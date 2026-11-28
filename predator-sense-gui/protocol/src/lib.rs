@@ -2566,19 +2566,58 @@ pub mod dmi {
     /// environment four times a second to notice a change nobody makes was the
     /// cost this removes. Neither value can change without restarting the
     /// process, or the machine.
+    ///
+    /// A root process ignores the override and reads DMI alone. The model
+    /// gates in the privileged helper (CoolBoost, the 24-bit keyboard) decide
+    /// which raw EC and USB writes are allowed, so they must not trust a
+    /// variable from the caller's environment. pkexec already clears it, but
+    /// the gate should hold on its own, whatever launched the helper.
     pub fn product_name() -> &'static str {
         static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         NAME.get_or_init(|| {
-            std::env::var("PREDATOR_SENSE_FORCE_MODEL")
-                .ok()
-                .or_else(|| {
+            choose_product_name(
+                std::env::var("PREDATOR_SENSE_FORCE_MODEL").ok(),
+                running_as_root(),
+                || {
                     std::fs::read_to_string("/sys/class/dmi/id/product_name")
                         .ok()
                         .map(|s| s.trim().to_string())
-                })
-                .unwrap_or_default()
+                },
+            )
         })
         .as_str()
+    }
+
+    /// The forced model when one is given and the process is not root,
+    /// otherwise what `dmi` reads. Pure, so the root rule is testable.
+    pub(crate) fn choose_product_name(
+        forced: Option<String>,
+        root: bool,
+        dmi: impl FnOnce() -> Option<String>,
+    ) -> String {
+        forced.filter(|_| !root).or_else(dmi).unwrap_or_default()
+    }
+
+    /// True when this process's effective UID is 0, read from
+    /// `/proc/self/status` so this crate needs no libc dependency. Counts as
+    /// root when the file cannot be read or parsed: the only cost of that is
+    /// losing the developer override, while the other way round would let the
+    /// override reach a privileged gate.
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| effective_uid(&status))
+            .map_or(true, |uid| uid == 0)
+    }
+
+    /// The effective UID from a `/proc/<pid>/status` text: the second field
+    /// of its `Uid:` line (real, effective, saved, filesystem).
+    pub(crate) fn effective_uid(status: &str) -> Option<u32> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().nth(1))
+            .and_then(|euid| euid.parse().ok())
     }
 
     pub fn product_matches(models: &[&str]) -> bool {
@@ -2613,6 +2652,60 @@ mod dmi_tests {
     #[test]
     fn any_listed_model_matches() {
         assert!(dmi::matches_model("Nitro AN515-58", &["PH16-71", "AN515-58"]));
+    }
+
+    #[test]
+    fn a_forced_model_wins_for_a_normal_user() {
+        let name = dmi::choose_product_name(Some("PH16-71".into()), false, || {
+            Some("Predator PH315-54".into())
+        });
+        assert_eq!(name, "PH16-71");
+    }
+
+    #[test]
+    fn root_ignores_the_forced_model_and_reads_dmi() {
+        // A root helper gates raw EC/USB writes on this name, so a variable
+        // from the caller's environment must not widen them.
+        let name = dmi::choose_product_name(Some("PH315-54".into()), true, || {
+            Some("Predator PHN16-73".into())
+        });
+        assert_eq!(name, "Predator PHN16-73");
+    }
+
+    #[test]
+    fn root_without_dmi_gets_an_empty_name_not_the_forced_one() {
+        let name = dmi::choose_product_name(Some("PH315-54".into()), true, || None);
+        assert_eq!(name, "");
+    }
+
+    #[test]
+    fn no_override_reads_dmi_for_anyone() {
+        for root in [false, true] {
+            let name = dmi::choose_product_name(None, root, || Some("Predator PH315-54".into()));
+            assert_eq!(name, "Predator PH315-54");
+        }
+    }
+
+    #[test]
+    fn the_effective_uid_is_the_second_field_of_the_uid_line() {
+        let status =
+            "Name:\tpkexec\nUmask:\t0022\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(dmi::effective_uid(status), Some(0));
+        let status = "Uid:\t0\t1000\t1000\t1000\n";
+        assert_eq!(dmi::effective_uid(status), Some(1000));
+    }
+
+    #[test]
+    fn a_status_without_a_readable_uid_line_gives_none() {
+        assert_eq!(dmi::effective_uid(""), None);
+        assert_eq!(dmi::effective_uid("Uid:\t1000\n"), None);
+        assert_eq!(dmi::effective_uid("Uid:\t1000\tx\t0\t0\n"), None);
+    }
+
+    #[test]
+    fn this_process_status_has_an_effective_uid() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        assert!(dmi::effective_uid(&status).is_some());
     }
 
     #[test]

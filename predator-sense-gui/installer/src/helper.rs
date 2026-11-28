@@ -252,8 +252,9 @@ fn require_24bit_keyboard(product: &str) -> AppResult {
 /// EC offset 0x10, confirmed only there; on another EC generation it rewrites
 /// a byte of unknown meaning (issue #103). The read is refused too, since a
 /// value from that byte says nothing about CoolBoost. The write goes through
-/// pkexec, which clears the environment, so `PREDATOR_SENSE_FORCE_MODEL`
-/// cannot widen it.
+/// pkexec, which clears the environment, and `dmi::product_name` ignores
+/// `PREDATOR_SENSE_FORCE_MODEL` as root anyway, so the override cannot widen
+/// it.
 fn require_coolboost_model(product: &str) -> AppResult {
     if dmi::matches_model(product, dmi::COOLBOOST_EC_MODELS) {
         Ok(())
