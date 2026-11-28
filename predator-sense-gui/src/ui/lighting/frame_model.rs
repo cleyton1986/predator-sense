@@ -1358,6 +1358,7 @@ mod tests {
                 ..RgbConfig::default()
             }),
             dynamic_effects: Default::default(),
+            off: false,
         };
         let setup = |keyboard: Option<FourZoneKeyboardState>, logo_on| {
             LightingSetup::from_manual(ManualSetup {
@@ -1377,6 +1378,12 @@ mod tests {
         // Keyboard at brightness 0 and logo off: everything is off.
         assert_eq!(shown(setup(Some(zones(0, true)), false)), Shows::Off);
         assert_eq!(shown(setup(Some(zones(0, false)), false)), Shows::Off);
+        // The Off tile at full brightness and logo off: everything is off.
+        let tile_off = FourZoneKeyboardState {
+            off: true,
+            ..zones(100, true)
+        };
+        assert_eq!(shown(setup(Some(tile_off), false)), Shows::Off);
         // Keyboard off, logo on: not off.
         assert_eq!(shown(setup(Some(zones(0, true)), true)), Shows::Manual);
         // No keyboard state held: only the logo counts, as before.
