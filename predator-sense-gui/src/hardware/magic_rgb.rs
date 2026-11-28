@@ -342,16 +342,27 @@ const HEADER_REPORTS: [[u8; REPORT_LEN]; 2] = [
     [0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF5],
 ];
 
+/// `per_key_family` selects the `766A`-`766E` wire format of the official
+/// `SunrexUSBKeyboard.dll` 5.1.526 (`FUN_1800018b0`, issue #76): byte 6 is
+/// `0xE0` only for a random colour (OpenRGB `color_mode` 3), never for the
+/// direction, which travels only in byte 7, and Slash (`0x49`) goes out as
+/// `0x4C`. The app has no random colour mode, so that byte stays 0 there.
+/// Other keyboards keep the bytes that were confirmed on them.
 fn keyboard_reports(
     effect: KeyboardEffect,
     brightness_pct: u8,
     speed: u8,
     reverse: bool,
     color: (u8, u8, u8),
+    per_key_family: bool,
 ) -> [[u8; REPORT_LEN]; 4] {
-    let code = effect.wire_code();
+    let code = if per_key_family && effect == KeyboardEffect::Slash {
+        KeyboardEffect::Slash2.wire_code()
+    } else {
+        effect.wire_code()
+    };
     let is_mag = (0x40..=0x4E).contains(&code);
-    let dir_flag: u8 = if reverse { 0xE0 } else { 0x00 };
+    let dir_flag: u8 = if reverse && !per_key_family { 0xE0 } else { 0x00 };
     let speed_byte = 10u8.saturating_sub(speed.min(9));
     let brightness_byte = brightness_pct.min(100);
     // Only confirmed non-zero for Wave (byte7 = 2nd direction param + 1);
@@ -455,7 +466,7 @@ pub fn set_keyboard_effect(
     } else {
         brightness_pct
     };
-    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue));
+    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue), per_key_family);
     if per_key_family {
         let mut writer = file.try_clone().map_err(|e| e.to_string())?;
         write_output_report(&mut writer, &path, &init_report())?;
@@ -637,7 +648,7 @@ mod tests {
 
     #[test]
     fn keyboard_static_white_matches_a_hand_computed_sequence() {
-        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255));
+        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255), false);
         assert_eq!(reports[0], HEADER_REPORTS[0]);
         assert_eq!(reports[1], HEADER_REPORTS[1]);
         // byte3=0x41 (Static), byte4=10-4=6, byte5=100, byte6=0 (not reversed),
@@ -650,7 +661,7 @@ mod tests {
 
     #[test]
     fn keyboard_wave_reversed_sets_direction_flag_and_byte7() {
-        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230));
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), false);
         // byte6 = 0xE0 (reversed), byte7 = reverse(1) + 1 = 2, byte4 = 10-9 = 1.
         assert_eq!(reports[2][4], 1);
         assert_eq!(reports[2][6], 0xE0);
@@ -660,11 +671,59 @@ mod tests {
     }
 
     #[test]
+    fn per_key_family_wave_reversed_keeps_byte6_clear_like_the_official_driver() {
+        // SunrexUSBKeyboard.dll FUN_1800018b0: byte6 = 0xE0 only for a random
+        // colour; the direction is byte7 = direction + 1 on Wave.
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), true);
+        let sum3: u8 = 1u8.wrapping_add(0).wrapping_add(2).wrapping_add(50).wrapping_add(0x43).wrapping_add(0x0A);
+        assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x43, 1, 50, 0x00, 2, !sum3]);
+        let forward = keyboard_reports(KeyboardEffect::Wave, 50, 9, false, (0, 200, 230), true);
+        assert_eq!(forward[2][6], 0x00);
+        assert_eq!(forward[2][7], 1);
+    }
+
+    #[test]
+    fn per_key_family_reverse_never_sets_byte6_on_any_effect() {
+        let effects = [
+            KeyboardEffect::Breathing,
+            KeyboardEffect::Snake,
+            KeyboardEffect::Neon,
+            KeyboardEffect::Rainbow,
+            KeyboardEffect::Slash,
+            KeyboardEffect::Zoom,
+            KeyboardEffect::RowWave,
+        ];
+        for effect in effects {
+            let reports = keyboard_reports(effect, 30, 5, true, (10, 20, 30), true);
+            assert_eq!(reports[2][6], 0x00, "{effect:?}");
+            assert_eq!(reports[2][7], 0x00, "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn per_key_family_sends_slash_as_0x4c_like_the_official_driver() {
+        // FUN_1800018b0: `case 'I': case 'L': cVar4 = 'L'`.
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, false, (255, 0, 0), true);
+        let sum3: u8 = 6u8.wrapping_add(40).wrapping_add(0x4C).wrapping_add(0x0A);
+        assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x4C, 6, 40, 0x00, 0x00, !sum3]);
+        assert_eq!(reports[3][3], 1);
+        let slash2 = keyboard_reports(KeyboardEffect::Slash2, 40, 4, false, (255, 0, 0), true);
+        assert_eq!(reports, slash2);
+    }
+
+    #[test]
+    fn other_keyboards_keep_their_confirmed_slash_and_reverse_bytes() {
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, true, (255, 0, 0), false);
+        assert_eq!(reports[2][3], 0x49);
+        assert_eq!(reports[2][6], 0xE0);
+    }
+
+    #[test]
     fn keyboard_off_is_still_a_full_four_report_command() {
         // Off (0x40) is still in the MAG_* range, so byte3 of report 4 stays 1
         // - it is not the same thing as the single-packet instant-off shortcut
         // this module deliberately does not implement (see module docs).
-        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0));
+        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0), false);
         assert_eq!(reports[2][3], 0x40);
         assert_eq!(reports[3][3], 1);
     }
