@@ -414,6 +414,22 @@ fn value_label() -> gtk::Label {
     label
 }
 
+/// The note under the plan buttons, if any. Without PWM the page explains
+/// that only Automatic, Max or a curve between them are possible, unless
+/// `fan::presets_refused` says even those are refused on this model.
+fn fan_note_key(
+    status: crate::hardware::capabilities::FanPresetStatus,
+    pwm: bool,
+) -> Option<&'static str> {
+    if crate::hardware::fan::presets_refused(status, pwm) {
+        Some("fan_presets_disabled_note")
+    } else if !pwm {
+        Some("fan_no_pwm_note_ec")
+    } else {
+        None
+    }
+}
+
 pub fn build() -> gtk::Widget {
     let caps = crate::hardware::capabilities::get();
     let cfg = config::load_app_config();
@@ -739,8 +755,12 @@ pub fn build() -> gtk::Widget {
     plan_row.append(&page.plan_desc);
     page_box.append(&plan_row);
 
-    if !caps.fan_pwm {
-        let note = gtk::Label::new(Some(crate::i18n::t("fan_no_pwm_note_ec")));
+    // Where `set_fan_mode` refuses both presets, the usual no-PWM note would
+    // promise Automatic and Max that never reach the fans, so say that the
+    // presets are off instead. No control changes: the plan still saves, it
+    // just is not applied, which this note now explains.
+    if let Some(key) = fan_note_key(caps.fan_preset_status, caps.fan_pwm) {
+        let note = gtk::Label::new(Some(crate::i18n::t(key)));
         note.add_css_class("info-note");
         note.set_halign(gtk::Align::Start);
         note.set_xalign(0.0);
@@ -1290,4 +1310,32 @@ fn draw_animated_fan(cr: &gtk4::cairo::Context, w: f64, h: f64, rotation: f64, r
         Some(&grad),
         (0.0, 0.0, 0.0, 0.0),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fan_note_key;
+    use crate::hardware::capabilities::FanPresetStatus;
+
+    #[test]
+    fn the_presets_disabled_note_shows_only_where_the_presets_are_refused() {
+        // PH317-55 / PH317-56: no PWM and the EC presets are refused.
+        assert_eq!(
+            fan_note_key(FanPresetStatus::KnownIncompatible, false),
+            Some("fan_presets_disabled_note")
+        );
+        // PH16-71: same list, but the PWM path carries the presets, so no note.
+        assert_eq!(fan_note_key(FanPresetStatus::KnownIncompatible, true), None);
+        // Other models without PWM keep the Automatic/Max/curve note.
+        assert_eq!(
+            fan_note_key(FanPresetStatus::Verified, false),
+            Some("fan_no_pwm_note_ec")
+        );
+        assert_eq!(
+            fan_note_key(FanPresetStatus::Unverified, false),
+            Some("fan_no_pwm_note_ec")
+        );
+        assert_eq!(fan_note_key(FanPresetStatus::Verified, true), None);
+        assert_eq!(fan_note_key(FanPresetStatus::Unverified, true), None);
+    }
 }
