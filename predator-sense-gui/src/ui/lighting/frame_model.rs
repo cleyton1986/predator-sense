@@ -72,10 +72,18 @@ fn all_off(setup: &LightingSetup, hw: &Hardware) -> bool {
             states.push(keyboard.effect == Effect::Off);
         }
     }
-    // The one-colour keyboard's Off; the four-zone and Helios 300 keyboards have none.
+    // The one-colour keyboard's Off; the Helios 300 keyboard has none.
     if hw.keyboard == Some(KeyboardKind::OneColour) {
         if let Some(keyboard) = m.magic_keyboard {
             states.push(keyboard.effect == crate::hardware::magic_rgb::KeyboardEffect::Off);
+        }
+    }
+    // The four-zone keyboard's Off is what it shows at brightness 0 ("Turn off keyboard
+    // light"). Without its state here, a lit four-zone keyboard beside an off logo made
+    // the mode read "Off".
+    if hw.keyboard == Some(KeyboardKind::Zones4) {
+        if let Some(keyboard) = &m.four_zone_keyboard {
+            states.push(keyboard.is_off());
         }
     }
     if hw.bar.is_some() {
@@ -1323,6 +1331,65 @@ mod tests {
                 &Lights::from(Hardware::PH16_71)
             ),
             ""
+        );
+    }
+
+    /// A lit four-zone keyboard keeps the mode from reading "Off" when only the logo is
+    /// off; at brightness 0 it counts as off with the rest.
+    #[test]
+    fn a_lit_four_zone_keyboard_keeps_the_mode_from_reading_off() {
+        use crate::config::CoverLogoSettings;
+        use crate::hardware::lighting_model::{FourZoneKeyboardState, ManualSetup};
+        use crate::hardware::rgb::{RgbConfig, RgbMode};
+        let hw = Hardware {
+            keyboard: Some(KeyboardKind::Zones4),
+            bar: None,
+            logo: Some(LogoKind::Ene),
+        };
+        let zones = |brightness, is_static| FourZoneKeyboardState {
+            static_zones: None,
+            brightness,
+            is_static,
+            dynamic_last: Some(RgbConfig {
+                mode: RgbMode::Neon,
+                brightness,
+                ..RgbConfig::default()
+            }),
+            dynamic_effects: Default::default(),
+        };
+        let setup = |keyboard: Option<FourZoneKeyboardState>, logo_on| {
+            LightingSetup::from_manual(ManualSetup {
+                four_zone_keyboard: keyboard,
+                cover_logo: Some(CoverLogoSettings {
+                    enabled: logo_on,
+                    ..CoverLogoSettings::default()
+                }),
+                ..ManualSetup::default()
+            })
+        };
+        let shown = |s| shows(&lighting(None, false, s), &hw);
+        // Static zones lit, logo off: the keyboard is on.
+        assert_eq!(shown(setup(Some(zones(100, true)), false)), Shows::Manual);
+        // An effect lit, logo off: the keyboard is on.
+        assert_eq!(shown(setup(Some(zones(100, false)), false)), Shows::Manual);
+        // Keyboard at brightness 0 and logo off: everything is off.
+        assert_eq!(shown(setup(Some(zones(0, true)), false)), Shows::Off);
+        assert_eq!(shown(setup(Some(zones(0, false)), false)), Shows::Off);
+        // Keyboard off, logo on: not off.
+        assert_eq!(shown(setup(Some(zones(0, true)), true)), Shows::Manual);
+        // No keyboard state held: only the logo counts, as before.
+        assert_eq!(shown(setup(None, false)), Shows::Off);
+        // Another machine's keyboard kind ignores the four-zone state.
+        let per_key_hw = Hardware {
+            keyboard: Some(KeyboardKind::PerKey),
+            ..hw
+        };
+        assert_eq!(
+            shows(
+                &lighting(None, false, setup(Some(zones(100, true)), false)),
+                &per_key_hw
+            ),
+            Shows::Off
         );
     }
 
