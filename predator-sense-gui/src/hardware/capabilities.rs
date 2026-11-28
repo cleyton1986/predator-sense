@@ -43,6 +43,11 @@ pub struct Capabilities {
     pub predator_key: bool,
     /// Raw EC access (/dev/ec) — needed for CoolBoost / LCD overdrive / etc.
     pub ec: bool,
+    /// CoolBoost can be offered: raw EC access *and* a chassis whose EC is
+    /// confirmed to keep CoolBoost at offset 0x10
+    /// (`dmi::COOLBOOST_EC_MODELS`). `ec` alone said nothing about what that
+    /// byte means on this model (issue #103).
+    pub coolboost: bool,
     /// NVIDIA GPU monitoring available without waking the dGPU during detection.
     pub nvidia_gpu: bool,
     /// Adjustable charge threshold: the generic power_supply
@@ -121,6 +126,10 @@ impl Capabilities {
                 predator_sense_protocol::dmi::PREDATOR_KEY_MODELS,
             ),
             ec: Path::new("/dev/ec").exists(),
+            coolboost: Path::new("/dev/ec").exists()
+                && crate::hardware::sysinfo::product_matches(
+                    predator_sense_protocol::dmi::COOLBOOST_EC_MODELS,
+                ),
             nvidia_gpu: crate::hardware::nvidia::is_available(),
             battery_limit: battery_charge_limit().is_some(),
             battery_health: health_mode_control().is_some(),

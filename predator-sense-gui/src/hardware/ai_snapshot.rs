@@ -33,16 +33,21 @@ pub fn append_snapshot() {
         battery_attribute("capacity").and_then(|v| v.trim().parse::<u32>().ok());
     let battery_status = battery_attribute("status").map(|v| v.trim().to_string());
 
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "cpu_temp_c": s.cpu_temp,
         "gpu_temp_c": s.gpu_temp,
         "cpu_fan_rpm": s.cpu_fan_rpm,
         "gpu_fan_rpm": s.gpu_fan_rpm,
         "thermal_profile": current_profile,
-        "coolboost_enabled": fan::get_coolboost(),
         "battery_capacity_pct": battery_capacity_pct,
         "battery_status": battery_status,
     });
+    // Only where CoolBoost is confirmed (`caps.coolboost`, issue #103), and
+    // only when the read worked: a failed read used to report `false`, which
+    // the model took as a fact to act on. `fan::get_coolboost` logs the failure.
+    if let Some(enabled) = fan::get_coolboost() {
+        line["coolboost_enabled"] = serde_json::Value::Bool(enabled);
+    }
 
     let _ = fs::create_dir_all(snapshot_dir());
     if let Ok(mut f) = fs::OpenOptions::new()

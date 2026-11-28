@@ -508,10 +508,18 @@ fn build_main_ui(app: &adw::Application, window: &gtk::ApplicationWindow) {
         // skipped the preset only while `fan_auto_curve_enabled` was set. The
         // reconciler owns the fans under every plan, not just the curve, so
         // there is no case left where startup should write them.
-        if crate::hardware::capabilities::get().ec && coolboost_enabled {
+        // Gated on `coolboost`, not `ec`: on a model whose EC is not known to
+        // keep CoolBoost at 0x10, a saved `true` would rewrite an unknown EC
+        // byte on every start (issue #103). A failure is logged, since a
+        // silently dropped re-apply left nothing to go on.
+        if crate::hardware::capabilities::get().coolboost && coolboost_enabled {
             background::run(
                 move || {
-                    let _ = crate::hardware::fan::set_coolboost(true);
+                    if let Err(e) = crate::hardware::fan::set_coolboost(true) {
+                        crate::hardware::applog::error(&format!(
+                            "startup: CoolBoost not reapplied: {e}"
+                        ));
+                    }
                 },
                 |()| {},
             );

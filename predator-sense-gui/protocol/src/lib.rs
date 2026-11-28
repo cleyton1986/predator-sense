@@ -2528,6 +2528,20 @@ pub mod dmi {
     /// keyboard's idle timer back there when the GUI is gone.
     pub const CHICONY_24BIT_MODELS: &[&str] = &["PH16-71"];
 
+    /// Chassis whose EC is confirmed to hold the CoolBoost latch at offset
+    /// 0x10 (the helper's `coolboost` / `coolboost-read`).
+    ///
+    /// The offset came over from the original port, written for this
+    /// project's own PH315-54, and was then sent to every model with
+    /// `/dev/ec`. On another EC generation that byte means something else,
+    /// or nothing: on a PHN16-73 (issue #103) CoolBoost changed no RPM and
+    /// the byte read back differently from what was written, so the app was
+    /// writing an unknown EC byte on every start. One list for the GUI, which
+    /// offers the switch only here, and for the privileged helper, which
+    /// refuses the write anywhere else. Add a model only once someone has
+    /// confirmed the byte on real hardware.
+    pub const COOLBOOST_EC_MODELS: &[&str] = &["PH315-54"];
+
     /// True when `product_name` names one of `models`.
     ///
     /// Model codes are compared as whole whitespace-separated words, so
@@ -2618,6 +2632,20 @@ mod dmi_tests {
     #[test]
     fn the_predator_key_list_is_the_one_both_crates_use() {
         assert_eq!(dmi::PREDATOR_KEY_MODELS, &["PH16-71"]);
+    }
+
+    #[test]
+    fn coolboost_is_only_offered_where_its_ec_byte_is_confirmed() {
+        assert_eq!(dmi::COOLBOOST_EC_MODELS, &["PH315-54"]);
+        assert!(dmi::matches_model(
+            "Predator PH315-54",
+            dmi::COOLBOOST_EC_MODELS
+        ));
+        // Issue #103: a different EC generation, where 0x10 is not CoolBoost.
+        assert!(!dmi::matches_model(
+            "Predator PHN16-73",
+            dmi::COOLBOOST_EC_MODELS
+        ));
     }
 
     #[test]

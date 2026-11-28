@@ -247,6 +247,24 @@ fn require_24bit_keyboard(product: &str) -> AppResult {
     }
 }
 
+/// Refuses CoolBoost on a chassis not in `dmi::COOLBOOST_EC_MODELS`
+/// (`product` is its DMI name), as the GUI does. CoolBoost is a raw write to
+/// EC offset 0x10, confirmed only there; on another EC generation it rewrites
+/// a byte of unknown meaning (issue #103). The read is refused too, since a
+/// value from that byte says nothing about CoolBoost. The write goes through
+/// pkexec, which clears the environment, so `PREDATOR_SENSE_FORCE_MODEL`
+/// cannot widen it.
+fn require_coolboost_model(product: &str) -> AppResult {
+    if dmi::matches_model(product, dmi::COOLBOOST_EC_MODELS) {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "CoolBoost is only confirmed on {:?}; this is '{product}'",
+            dmi::COOLBOOST_EC_MODELS
+        )))
+    }
+}
+
 /// One command of the 24-bit family, only on a chassis with that keyboard
 /// ([`require_24bit_keyboard`] on DMI; pkexec clears the environment, so
 /// `PREDATOR_SENSE_FORCE_MODEL` does not reach a root helper, and a GUI
@@ -1053,8 +1071,14 @@ fn run_with_paths(args: &[String], sysfs: &Path, ec: &Path) -> AppResult {
             println!("{}", preset.map(FanPreset::as_str).unwrap_or("unknown"));
             Ok(())
         }
-        HelperAction::CoolBoost => ec_bool_write(&args[1], ec, EcRegister::CoolBoost),
-        HelperAction::CoolBoostRead => ec_print(ec, EcRegister::CoolBoost),
+        HelperAction::CoolBoost => {
+            require_coolboost_model(dmi::product_name())?;
+            ec_bool_write(&args[1], ec, EcRegister::CoolBoost)
+        }
+        HelperAction::CoolBoostRead => {
+            require_coolboost_model(dmi::product_name())?;
+            ec_print(ec, EcRegister::CoolBoost)
+        }
         HelperAction::BatteryLimit => {
             let enabled = parse_bool(&args[1])?;
             let threshold = if enabled {
@@ -4020,6 +4044,15 @@ mod tests {
             error.contains("tests never reach the keyboard") || error.contains("only for"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn coolboost_is_refused_off_its_confirmed_models() {
+        assert_eq!(require_coolboost_model("Predator PH315-54"), Ok(()));
+        // Issue #103: 0x10 is not known to be CoolBoost on this EC.
+        assert!(require_coolboost_model("Predator PHN16-73").is_err());
+        assert!(require_coolboost_model("Predator PH315-54X").is_err());
+        assert!(require_coolboost_model("").is_err());
     }
 
     #[test]

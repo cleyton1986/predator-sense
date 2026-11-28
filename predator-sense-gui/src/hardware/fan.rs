@@ -106,14 +106,42 @@ pub fn get_fan_mode() -> Option<FanMode> {
     }
 }
 
-/// Toggle CoolBoost on/off
+/// Toggle CoolBoost on/off.
+///
+/// Refused off `caps.coolboost`: CoolBoost is one raw EC byte (0x10) known to
+/// mean CoolBoost only on `dmi::COOLBOOST_EC_MODELS`. Checked here rather than
+/// only where the switch is built, so every caller (the AI assistant
+/// included) gets the same answer. The helper refuses too.
 pub fn set_coolboost(enabled: bool) -> Result<(), String> {
+    if !crate::hardware::capabilities::get().coolboost {
+        return Err(coolboost_unsupported());
+    }
     crate::hardware::helper::write_switch(HelperAction::CoolBoost, enabled)
 }
 
-/// Read CoolBoost state from EC
-pub fn get_coolboost() -> bool {
-    crate::hardware::helper::read_switch(HelperAction::CoolBoostRead).unwrap_or(false)
+/// Read CoolBoost state from EC.
+///
+/// `None` when the model is not on the CoolBoost list or the read failed.
+/// This used to turn a failed read into `false`, so the page showed Off with
+/// CoolBoost on and nothing in the log said why (issue #103). The failure is
+/// logged and the caller decides what to show.
+pub fn get_coolboost() -> Option<bool> {
+    if !crate::hardware::capabilities::get().coolboost {
+        return None;
+    }
+    let state = crate::hardware::helper::read_switch(HelperAction::CoolBoostRead);
+    if state.is_none() {
+        crate::hardware::applog::error("CoolBoost: reading the EC state failed");
+    }
+    state
+}
+
+fn coolboost_unsupported() -> String {
+    format!(
+        "CoolBoost is only confirmed on {:?}; this is '{}'",
+        predator_sense_protocol::dmi::COOLBOOST_EC_MODELS,
+        crate::hardware::capabilities::get().model
+    )
 }
 
 /// True if the kernel exposes hwmon PWM control (kernel >= 6.14 + ACER_CAP_PWM model).

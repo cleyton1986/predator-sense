@@ -433,8 +433,9 @@ pub fn build() -> gtk::Widget {
     title_row.append(&use_mode);
 
     // CoolBoost is a firmware boost, not a plan and not per mode, so it sits
-    // with the page title rather than under "Fans for".
-    if caps.ec {
+    // with the page title rather than under "Fans for". Only on a model whose
+    // EC is confirmed to keep it at 0x10 (`caps.coolboost`, issue #103).
+    if caps.coolboost {
         let cb_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let desc = crate::i18n::t("fan_coolboost_desc");
         cb_box.set_tooltip_text(Some(desc));
@@ -453,14 +454,26 @@ pub fn build() -> gtk::Widget {
         // The EC read costs roughly 150 ms through the helper, so it happens
         // on a worker and the switch stays insensitive until it answers.
         // Connecting the handler only after `set_active` is what keeps the
-        // read from writing the value straight back.
+        // read from writing the value straight back. A failed read shows the
+        // saved choice rather than Off: Off there read as "the app turned it
+        // off" when the app simply could not tell (`fan::get_coolboost`
+        // already logged it).
         background::run(fan::get_coolboost, move |enabled| {
+            let enabled = enabled.unwrap_or_else(|| config::load_app_config().coolboost_enabled);
             cb_switch.set_active(enabled);
             cb_switch.connect_state_set(move |_, enabled| {
-                let _ = fan::set_coolboost(enabled);
+                if let Err(e) = fan::set_coolboost(enabled) {
+                    crate::hardware::applog::error(&format!(
+                        "CoolBoost: writing {enabled} failed: {e}"
+                    ));
+                }
                 let mut c = config::load_app_config();
                 c.coolboost_enabled = enabled;
-                let _ = config::save_app_config(&c);
+                if let Err(e) = config::save_app_config(&c) {
+                    crate::hardware::applog::error(&format!(
+                        "CoolBoost: saving the choice failed: {e}"
+                    ));
+                }
                 glib::Propagation::Proceed
             });
             cb_switch.set_sensitive(true);
@@ -480,7 +493,7 @@ pub fn build() -> gtk::Widget {
     discard_button.set_visible(false);
     // Without CoolBoost there is nothing to divide, so the separator stays
     // out of the row and its visibility changes go nowhere.
-    if caps.ec {
+    if caps.coolboost {
         title_row.append(&discard_sep);
     }
     title_row.append(&changed_tag);
