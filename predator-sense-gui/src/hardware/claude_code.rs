@@ -6,9 +6,12 @@
 //! "hooks", configured in `~/.claude/settings.json`). This module installs
 //! those hooks pointing back at this binary with `--claude-code-hook <state>`;
 //! `main` hands that argument to `run_hook` before GTK starts, so each event
-//! is one short-lived process that writes the ENEK5130 controller directly
+//! is one short-lived process that writes the keyboard directly and exits.
+//! Two keyboards are driven ([`KeyboardBackend`]): the ENEK5130 controller
 //! (the udev rule the installer ships already gives the `input` group access
-//! to its hidraw node, so no privileged helper is involved) and exits.
+//! to its hidraw node) and, without it, the four-zone WMI keyboard of the
+//! older models through the `acer-gkbbl` character devices the kernel module
+//! creates world-writable. Neither needs a privileged helper.
 //!
 //! Each hook is a new process, so the state of the session - which state is
 //! showing and which devices this module lit - lives in a small file under
@@ -30,7 +33,8 @@ use serde_json::{json, Value};
 
 use crate::config::{self, AppConfig};
 use crate::hardware::hid_rgb;
-use crate::hardware::rgb::{Direction, RgbConfig, RgbMode};
+use crate::hardware::lighting_model::{FourZoneCommand, FourZoneKeyboardState};
+use crate::hardware::rgb::{self, Direction, KeyboardWrite, RgbConfig, RgbMode};
 
 /// Argument `main` intercepts before anything GTK-related runs.
 pub const HOOK_ARGUMENT: &str = predator_sense_protocol::internal::CLAUDE_CODE_HOOK_ARGUMENT;
@@ -244,10 +248,79 @@ fn lock() -> Result<File, String> {
 // Hardware
 // ---------------------------------------------------------------------------
 
+/// The keyboard the session state is shown on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardBackend {
+    /// The ENEK5130 controller, over its hidraw node.
+    Ene,
+    /// The four-zone keyboard over WMI (`/dev/acer-gkbbl-0` and
+    /// `/dev/acer-gkbbl-static-0`).
+    Wmi,
+}
+
+/// Which keyboard this machine has, the ENE controller first when both are
+/// there (it is the one the WMI path cannot reach on the models that have
+/// it). `None` when neither is.
+pub fn keyboard_backend() -> Option<KeyboardBackend> {
+    backend_from(
+        hid_rgb::is_available(),
+        rgb::is_module_loaded() && rgb::is_static_device_available(),
+    )
+}
+
+fn backend_from(ene: bool, wmi: bool) -> Option<KeyboardBackend> {
+    if ene {
+        Some(KeyboardBackend::Ene)
+    } else if wmi {
+        Some(KeyboardBackend::Wmi)
+    } else {
+        None
+    }
+}
+
+/// What the four-zone WMI keyboard is sent for `light`, the same write as the
+/// RGB page's Apply (`rgb::apply_keyboard`): the effect when the keyboard
+/// runs it on this chassis (`effect_runs`, `rgb::wmi_effect_runs` - Twinkling
+/// leaves the PH315-54 dark), otherwise the color on all four zones. As on the
+/// ENE controller, never nothing, since the color is the whole point.
+fn wmi_write(light: &StateLight, effect_runs: impl Fn(RgbMode) -> bool) -> KeyboardWrite {
+    let color = (light.red, light.green, light.blue);
+    let effect = light.mode != RgbMode::Static && effect_runs(light.mode);
+    KeyboardWrite {
+        is_static: !effect,
+        zone_colors: [color; 4],
+        brightness: 100,
+        mode: if effect { light.mode } else { RgbMode::Static },
+        speed: if effect { light.speed.min(9) } else { 0 },
+        direction: Direction::RightToLeft,
+        color,
+    }
+}
+
+/// What puts the four-zone WMI keyboard back as the lights last showed it:
+/// config.json's record of it (the `rgb_*` fields), which the per-mode
+/// lighting rewrites each time it applies the active power mode's look, sent
+/// as that lighting sends it (`FourZoneKeyboardState::command`, its "Turn off
+/// keyboard light" at brightness 0). `None` with nothing recorded.
+fn wmi_restore(cfg: &AppConfig) -> Option<FourZoneCommand> {
+    FourZoneKeyboardState::record(cfg)
+        .filter(FourZoneKeyboardState::shows_something)
+        .map(|state| state.command())
+}
+
+fn apply_keyboard(backend: KeyboardBackend, light: &StateLight) -> Result<(), String> {
+    match backend {
+        KeyboardBackend::Ene => apply_ene_keyboard(light),
+        KeyboardBackend::Wmi => {
+            rgb::apply_keyboard(&wmi_write(light, rgb::wmi_effect_runs), false).map(drop)
+        }
+    }
+}
+
 /// The keyboard runs a native effect when the controller has one for this
 /// mode, and falls back to a solid color otherwise - never to nothing, since
 /// the color is the whole point.
-fn apply_keyboard(light: &StateLight) -> Result<(), String> {
+fn apply_ene_keyboard(light: &StateLight) -> Result<(), String> {
     if light.mode != RgbMode::Static && hid_rgb::keyboard_supports_effect(light.mode) {
         hid_rgb::set_effect(
             light.mode,
@@ -286,7 +359,18 @@ fn apply_cover_logo(light: &StateLight) -> Result<(), String> {
 /// Puts back the keyboard lighting last applied from the Lighting page - the
 /// same saved state the daemon replays after resume. With nothing saved there
 /// is nothing truthful to go back to, so the keyboard is left as it is.
-fn restore_keyboard(cfg: &AppConfig) -> Result<(), String> {
+fn restore_keyboard(backend: KeyboardBackend, cfg: &AppConfig) -> Result<(), String> {
+    match backend {
+        KeyboardBackend::Ene => restore_ene_keyboard(cfg),
+        KeyboardBackend::Wmi => match wmi_restore(cfg) {
+            Some(FourZoneCommand::Off) => rgb::turn_off_keyboard(false),
+            Some(FourZoneCommand::Write(write)) => rgb::apply_keyboard(&write, false).map(drop),
+            None => Ok(()),
+        },
+    }
+}
+
+fn restore_ene_keyboard(cfg: &AppConfig) -> Result<(), String> {
     if cfg.rgb_is_static {
         for zone in cfg.rgb_static_zones.iter().flatten() {
             let Some(&mask) = hid_rgb::ZONE_MASKS.get((zone.zone as usize).wrapping_sub(1)) else {
@@ -367,6 +451,10 @@ fn transition(state: Option<State>, force: bool) -> Result<(), String> {
     let cfg = config::load_app_config();
     let previous = load_session();
     let mut next = wanted(&cfg.claude_code, state);
+    let backend = keyboard_backend();
+    if backend.is_none() {
+        next.keyboard = false;
+    }
     // A logo that is not there must not fail every single event.
     if next.cover_logo && !hid_rgb::has_cover_logo() {
         next.cover_logo = false;
@@ -388,16 +476,16 @@ fn transition(state: Option<State>, force: bool) -> Result<(), String> {
         }
     };
 
-    if previous.keyboard && !next.keyboard {
-        note(restore_keyboard(&cfg));
+    if let (true, false, Some(backend)) = (previous.keyboard, next.keyboard, backend) {
+        note(restore_keyboard(backend, &cfg));
     }
     if previous.cover_logo && !next.cover_logo {
         note(restore_cover_logo(&cfg));
     }
     if let Some(state) = state {
         let light = cfg.claude_code.light(state);
-        if next.keyboard {
-            note(apply_keyboard(light));
+        if let (true, Some(backend)) = (next.keyboard, backend) {
+            note(apply_keyboard(backend, light));
         }
         if next.cover_logo {
             note(apply_cover_logo(light));
@@ -430,7 +518,7 @@ pub fn run_hook(argument: Option<&str>) -> i32 {
             return 0;
         }
     };
-    if runtime_dir().is_none() || !hid_rgb::is_available() {
+    if runtime_dir().is_none() || keyboard_backend().is_none() {
         return 0;
     }
     if let Err(e) = transition(state, false) {
@@ -453,8 +541,8 @@ pub fn preview(state: State) -> Result<(), String> {
     let settings = config::load_app_config().claude_code;
     let light = settings.light(state);
     play_sound(state, &light.sound);
-    if settings.keyboard {
-        apply_keyboard(light)?;
+    if let (true, Some(backend)) = (settings.keyboard, keyboard_backend()) {
+        apply_keyboard(backend, light)?;
     }
     if settings.cover_logo && hid_rgb::has_cover_logo() {
         apply_cover_logo(light)?;
@@ -474,8 +562,9 @@ pub fn preview_sound(state: State) {
 // Claude Code hook registration
 // ---------------------------------------------------------------------------
 
-/// `~/.claude/settings.json`, or the same file under `$CLAUDE_CONFIG_DIR`.
-fn claude_settings_path() -> PathBuf {
+/// `~/.claude/settings.json`, or the same file under `$CLAUDE_CONFIG_DIR`:
+/// the file the hooks are written to, which the page also names.
+pub fn claude_settings_path() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -866,6 +955,153 @@ mod tests {
             }
         );
         assert_eq!(wanted(&settings, None), Session::default());
+    }
+
+    #[test]
+    fn the_ene_controller_wins_over_the_wmi_keyboard() {
+        assert_eq!(backend_from(true, true), Some(KeyboardBackend::Ene));
+        assert_eq!(backend_from(true, false), Some(KeyboardBackend::Ene));
+        assert_eq!(backend_from(false, true), Some(KeyboardBackend::Wmi));
+        assert_eq!(backend_from(false, false), None);
+    }
+
+    fn light(mode: RgbMode, speed: u8) -> StateLight {
+        StateLight {
+            mode,
+            speed,
+            ..StateLight::solid(10, 20, 30)
+        }
+    }
+
+    fn solid_write(color: (u8, u8, u8)) -> KeyboardWrite {
+        KeyboardWrite {
+            is_static: true,
+            zone_colors: [color; 4],
+            brightness: 100,
+            mode: RgbMode::Static,
+            speed: 0,
+            direction: Direction::RightToLeft,
+            color,
+        }
+    }
+
+    #[test]
+    fn every_default_state_is_its_color_on_all_four_wmi_zones() {
+        let settings = ClaudeCodeSettings::default();
+        for state in State::ALL {
+            let light = settings.light(state);
+            assert_eq!(
+                wmi_write(light, |_| true),
+                solid_write((light.red, light.green, light.blue)),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wmi_effect_carries_its_mode_speed_and_color_at_full_brightness() {
+        for mode in [
+            RgbMode::Breath,
+            RgbMode::Neon,
+            RgbMode::Wave,
+            RgbMode::Shifting,
+            RgbMode::Zoom,
+            RgbMode::Meteor,
+            RgbMode::Twinkling,
+        ] {
+            let write = wmi_write(&light(mode, 7), |_| true);
+            assert_eq!(
+                write,
+                KeyboardWrite {
+                    is_static: false,
+                    zone_colors: [(10, 20, 30); 4],
+                    brightness: 100,
+                    mode,
+                    speed: 7,
+                    direction: Direction::RightToLeft,
+                    color: (10, 20, 30),
+                },
+                "{mode:?}"
+            );
+        }
+        // The page allows 0 to 9; anything above is clamped, not sent.
+        assert_eq!(wmi_write(&light(RgbMode::Wave, 200), |_| true).speed, 9);
+    }
+
+    #[test]
+    fn an_effect_the_chassis_does_not_run_is_shown_as_its_color() {
+        // TWINKLING_DARK_MODELS: Twinkling leaves the PH315-54 unlit.
+        let runs = |mode| mode != RgbMode::Twinkling;
+        assert_eq!(
+            wmi_write(&light(RgbMode::Twinkling, 5), runs),
+            solid_write((10, 20, 30))
+        );
+        assert!(!wmi_write(&light(RgbMode::Breath, 5), runs).is_static);
+    }
+
+    fn recorded(cfg: &mut AppConfig, zones: Option<[u8; 3]>, brightness: u8) {
+        cfg.rgb_static_zones = zones.map(|[red, green, blue]| {
+            (1..=4)
+                .map(|zone| config::ZoneColor {
+                    zone,
+                    red,
+                    green,
+                    blue,
+                })
+                .collect()
+        });
+        cfg.rgb_brightness = brightness;
+        cfg.rgb_is_static = true;
+        cfg.rgb_dynamic_last = None;
+    }
+
+    #[test]
+    fn off_puts_the_recorded_wmi_lighting_back() {
+        let mut cfg = AppConfig::default();
+        recorded(&mut cfg, Some([1, 2, 3]), 60);
+        let Some(FourZoneCommand::Write(write)) = wmi_restore(&cfg) else {
+            panic!("the zone colours are written back");
+        };
+        // The effect half is not shown while static, so only these count.
+        assert_eq!(
+            (write.is_static, write.zone_colors, write.brightness),
+            (true, [(1, 2, 3); 4], 60)
+        );
+
+        let effect = RgbConfig {
+            mode: RgbMode::Wave,
+            speed: 3,
+            brightness: 80,
+            direction: Direction::LeftToRight,
+            red: 9,
+            green: 8,
+            blue: 7,
+        };
+        cfg.rgb_is_static = false;
+        cfg.rgb_dynamic_last = Some(effect);
+        let Some(FourZoneCommand::Write(write)) = wmi_restore(&cfg) else {
+            panic!("an effect is written back");
+        };
+        assert_eq!(
+            (write.is_static, write.mode, write.speed, write.brightness),
+            (false, RgbMode::Wave, 3, 80)
+        );
+        assert_eq!(write.direction, Direction::LeftToRight);
+        assert_eq!(write.color, (9, 8, 7));
+    }
+
+    #[test]
+    fn off_turns_a_recorded_dark_wmi_keyboard_off_again() {
+        let mut cfg = AppConfig::default();
+        recorded(&mut cfg, Some([0, 0, 0]), 0);
+        assert_eq!(wmi_restore(&cfg), Some(FourZoneCommand::Off));
+    }
+
+    #[test]
+    fn off_leaves_a_wmi_keyboard_with_nothing_recorded_as_it_is() {
+        let mut cfg = AppConfig::default();
+        recorded(&mut cfg, None, 100);
+        assert_eq!(wmi_restore(&cfg), None);
     }
 
     /// A fresh, empty directory for one test.

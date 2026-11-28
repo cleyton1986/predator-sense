@@ -903,8 +903,10 @@ fn t_pt(key: &str) -> &str {
         "claude_code_title" => "Iluminação do Claude Code",
         "claude_code_desc" => "O teclado mostra o que o Claude Code está fazendo: trabalhando, esperando sua resposta, terminou ou atingiu o limite de uso. Ao fim da sessão, a iluminação salva na página Iluminação volta.",
         "claude_code_enable" => "Ativar hooks do Claude Code",
-        "claude_code_enable_desc" => "Adiciona os hooks em ~/.claude/settings.json sem mexer nos que já existem. Desativar remove só os deste app.",
-        "claude_code_no_controller" => "Controlador de iluminação ENEK5130 não detectado. Este recurso grava direto nele, então não faz nada nesta máquina.",
+        "claude_code_enable_desc" => "Adiciona os hooks em {0} sem mexer nos que já existem. Desativar remove só os deste app.",
+        "claude_code_backend_ene" => "Teclado: controlador de iluminação ENEK5130 (hidraw).",
+        "claude_code_backend_wmi" => "Teclado: teclado de 4 zonas via WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "Nenhum teclado compatível detectado: nem o controlador ENEK5130 nem o teclado de 4 zonas via WMI (/dev/acer-gkbbl-0). Este recurso não faz nada nesta máquina.",
         "claude_code_devices" => "Dispositivos",
         "claude_code_keyboard" => "Teclado",
         "claude_code_cover_logo_desc" => "Usa a cor estática nos efeitos que o logo não tem.",
@@ -1774,8 +1776,10 @@ fn t_en(key: &str) -> &str {
         "claude_code_title" => "Claude Code lighting",
         "claude_code_desc" => "The keyboard shows what Claude Code is doing: working, waiting for your answer, finished, or stopped by a usage limit. When the session ends, the lighting saved on the Lighting page comes back.",
         "claude_code_enable" => "Enable Claude Code hooks",
-        "claude_code_enable_desc" => "Adds the hooks to ~/.claude/settings.json without touching the ones already there. Turning this off removes only this app's.",
-        "claude_code_no_controller" => "ENEK5130 lighting controller not detected. This feature writes straight to it, so it does nothing on this machine.",
+        "claude_code_enable_desc" => "Adds the hooks to {0} without touching the ones already there. Turning this off removes only this app's.",
+        "claude_code_backend_ene" => "Keyboard: ENEK5130 lighting controller (hidraw).",
+        "claude_code_backend_wmi" => "Keyboard: four-zone keyboard over WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "No supported keyboard detected: neither the ENEK5130 controller nor the four-zone WMI keyboard (/dev/acer-gkbbl-0). This feature does nothing on this machine.",
         "claude_code_devices" => "Devices",
         "claude_code_keyboard" => "Keyboard",
         "claude_code_cover_logo_desc" => "Uses the static color for effects the logo does not have.",
@@ -2645,8 +2649,10 @@ fn t_es(key: &str) -> &str {
         "claude_code_title" => "Iluminación de Claude Code",
         "claude_code_desc" => "El teclado muestra lo que está haciendo Claude Code: trabajando, esperando tu respuesta, terminado o detenido por un límite de uso. Al terminar la sesión, vuelve la iluminación guardada en la página Iluminación.",
         "claude_code_enable" => "Activar hooks de Claude Code",
-        "claude_code_enable_desc" => "Añade los hooks a ~/.claude/settings.json sin tocar los que ya existen. Al desactivarlo solo se quitan los de esta app.",
-        "claude_code_no_controller" => "No se detectó el controlador de iluminación ENEK5130. Esta función escribe directamente en él, así que no hace nada en esta máquina.",
+        "claude_code_enable_desc" => "Añade los hooks a {0} sin tocar los que ya existen. Al desactivarlo solo se quitan los de esta app.",
+        "claude_code_backend_ene" => "Teclado: controlador de iluminación ENEK5130 (hidraw).",
+        "claude_code_backend_wmi" => "Teclado: teclado de 4 zonas por WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "No se detectó ningún teclado compatible: ni el controlador ENEK5130 ni el teclado de 4 zonas por WMI (/dev/acer-gkbbl-0). Esta función no hace nada en esta máquina.",
         "claude_code_devices" => "Dispositivos",
         "claude_code_keyboard" => "Teclado",
         "claude_code_cover_logo_desc" => "Usa el color estático en los efectos que el logo no tiene.",
@@ -3515,8 +3521,10 @@ fn t_zh(key: &str) -> &str {
         "claude_code_title" => "Claude Code 灯光",
         "claude_code_desc" => "键盘会显示 Claude Code 当前的状态：正在工作、等待你的回复、已完成，或因用量限制而停止。会话结束后，会恢复在“灯光”页面保存的灯光。",
         "claude_code_enable" => "启用 Claude Code 钩子",
-        "claude_code_enable_desc" => "将钩子添加到 ~/.claude/settings.json，不会改动已有的钩子。关闭时只移除本应用添加的钩子。",
-        "claude_code_no_controller" => "未检测到 ENEK5130 灯光控制器。此功能直接写入该控制器，因此在本机上不起作用。",
+        "claude_code_enable_desc" => "将钩子添加到 {0}，不会改动已有的钩子。关闭时只移除本应用添加的钩子。",
+        "claude_code_backend_ene" => "键盘：ENEK5130 灯光控制器（hidraw）。",
+        "claude_code_backend_wmi" => "键盘：通过 WMI 控制的四区键盘（/dev/acer-gkbbl-0）。",
+        "claude_code_no_keyboard" => "未检测到支持的键盘：既没有 ENEK5130 控制器，也没有通过 WMI 控制的四区键盘（/dev/acer-gkbbl-0）。此功能在本机上不起作用。",
         "claude_code_devices" => "设备",
         "claude_code_keyboard" => "键盘",
         "claude_code_cover_logo_desc" => "对于 Logo 不支持的效果，使用静态颜色。",
@@ -4385,8 +4393,10 @@ fn t_ja(key: &str) -> &str {
         "claude_code_title" => "Claude Code ライティング",
         "claude_code_desc" => "キーボードが Claude Code の状態を表示します：作業中、あなたの回答待ち、完了、または使用制限による停止。セッションが終わると、「ライティング」ページで保存した設定に戻ります。",
         "claude_code_enable" => "Claude Code フックを有効にする",
-        "claude_code_enable_desc" => "~/.claude/settings.json にフックを追加します。既存のフックは変更しません。オフにすると、このアプリのフックだけを削除します。",
-        "claude_code_no_controller" => "ENEK5130 ライティングコントローラーが見つかりません。この機能はコントローラーに直接書き込むため、このマシンでは動作しません。",
+        "claude_code_enable_desc" => "{0} にフックを追加します。既存のフックは変更しません。オフにすると、このアプリのフックだけを削除します。",
+        "claude_code_backend_ene" => "キーボード：ENEK5130 ライティングコントローラー（hidraw）。",
+        "claude_code_backend_wmi" => "キーボード：WMI 経由の 4 ゾーンキーボード（/dev/acer-gkbbl-0）。",
+        "claude_code_no_keyboard" => "対応するキーボードが見つかりません。ENEK5130 コントローラーも WMI 経由の 4 ゾーンキーボード（/dev/acer-gkbbl-0）もありません。この機能はこのマシンでは動作しません。",
         "claude_code_devices" => "デバイス",
         "claude_code_keyboard" => "キーボード",
         "claude_code_cover_logo_desc" => "ロゴにない効果では静的カラーを使います。",
@@ -5255,8 +5265,10 @@ fn t_ru(key: &str) -> &str {
         "claude_code_title" => "Подсветка Claude Code",
         "claude_code_desc" => "Клавиатура показывает, что делает Claude Code: работает, ждёт вашего ответа, закончил или остановлен лимитом использования. По окончании сессии возвращается подсветка, сохранённая на странице «Подсветка».",
         "claude_code_enable" => "Включить хуки Claude Code",
-        "claude_code_enable_desc" => "Добавляет хуки в ~/.claude/settings.json, не трогая уже существующие. При отключении удаляются только хуки этого приложения.",
-        "claude_code_no_controller" => "Контроллер подсветки ENEK5130 не обнаружен. Эта функция пишет напрямую в него, поэтому на этом компьютере ничего не делает.",
+        "claude_code_enable_desc" => "Добавляет хуки в {0}, не трогая уже существующие. При отключении удаляются только хуки этого приложения.",
+        "claude_code_backend_ene" => "Клавиатура: контроллер подсветки ENEK5130 (hidraw).",
+        "claude_code_backend_wmi" => "Клавиатура: четырёхзонная клавиатура через WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "Поддерживаемая клавиатура не обнаружена: нет ни контроллера ENEK5130, ни четырёхзонной клавиатуры через WMI (/dev/acer-gkbbl-0). На этом компьютере функция ничего не делает.",
         "claude_code_devices" => "Устройства",
         "claude_code_keyboard" => "Клавиатура",
         "claude_code_cover_logo_desc" => "Для эффектов, которых нет у логотипа, используется статичный цвет.",
@@ -6125,8 +6137,10 @@ fn t_de(key: &str) -> &str {
         "claude_code_title" => "Claude-Code-Beleuchtung",
         "claude_code_desc" => "Die Tastatur zeigt, was Claude Code gerade tut: arbeitet, wartet auf deine Antwort, ist fertig oder wurde durch ein Nutzungslimit gestoppt. Nach dem Ende der Sitzung kehrt die auf der Seite Beleuchtung gespeicherte Beleuchtung zurück.",
         "claude_code_enable" => "Claude-Code-Hooks aktivieren",
-        "claude_code_enable_desc" => "Fügt die Hooks zu ~/.claude/settings.json hinzu, ohne vorhandene zu verändern. Beim Deaktivieren werden nur die dieser App entfernt.",
-        "claude_code_no_controller" => "ENEK5130-Beleuchtungscontroller nicht erkannt. Diese Funktion schreibt direkt auf ihn und bewirkt auf diesem Rechner daher nichts.",
+        "claude_code_enable_desc" => "Fügt die Hooks zu {0} hinzu, ohne vorhandene zu verändern. Beim Deaktivieren werden nur die dieser App entfernt.",
+        "claude_code_backend_ene" => "Tastatur: ENEK5130-Beleuchtungscontroller (hidraw).",
+        "claude_code_backend_wmi" => "Tastatur: Vier-Zonen-Tastatur über WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "Keine unterstützte Tastatur erkannt: weder der ENEK5130-Controller noch die Vier-Zonen-Tastatur über WMI (/dev/acer-gkbbl-0). Diese Funktion bewirkt auf diesem Rechner nichts.",
         "claude_code_devices" => "Geräte",
         "claude_code_keyboard" => "Tastatur",
         "claude_code_cover_logo_desc" => "Verwendet die statische Farbe für Effekte, die das Logo nicht hat.",
@@ -6996,8 +7010,10 @@ fn t_it(key: &str) -> &str {
         "claude_code_title" => "Illuminazione Claude Code",
         "claude_code_desc" => "La tastiera mostra cosa sta facendo Claude Code: al lavoro, in attesa della tua risposta, finito o fermato da un limite di utilizzo. Alla fine della sessione torna l'illuminazione salvata nella pagina Illuminazione.",
         "claude_code_enable" => "Attiva gli hook di Claude Code",
-        "claude_code_enable_desc" => "Aggiunge gli hook a ~/.claude/settings.json senza toccare quelli già presenti. Disattivandolo vengono rimossi solo quelli di questa app.",
-        "claude_code_no_controller" => "Controller di illuminazione ENEK5130 non rilevato. Questa funzione scrive direttamente su di esso, quindi su questa macchina non fa nulla.",
+        "claude_code_enable_desc" => "Aggiunge gli hook a {0} senza toccare quelli già presenti. Disattivandolo vengono rimossi solo quelli di questa app.",
+        "claude_code_backend_ene" => "Tastiera: controller di illuminazione ENEK5130 (hidraw).",
+        "claude_code_backend_wmi" => "Tastiera: tastiera a 4 zone tramite WMI (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "Nessuna tastiera compatibile rilevata: né il controller ENEK5130 né la tastiera a 4 zone tramite WMI (/dev/acer-gkbbl-0). Questa funzione non fa nulla su questa macchina.",
         "claude_code_devices" => "Dispositivi",
         "claude_code_keyboard" => "Tastiera",
         "claude_code_cover_logo_desc" => "Usa il colore statico per gli effetti che il logo non ha.",
@@ -7867,8 +7883,10 @@ fn t_tr(key: &str) -> &str {
         "claude_code_title" => "Claude Code aydınlatması",
         "claude_code_desc" => "Klavye, Claude Code'un ne yaptığını gösterir: çalışıyor, yanıtınızı bekliyor, bitti veya bir kullanım limiti nedeniyle durdu. Oturum bitince Aydınlatma sayfasında kaydedilen aydınlatma geri gelir.",
         "claude_code_enable" => "Claude Code hook'larını etkinleştir",
-        "claude_code_enable_desc" => "Hook'ları ~/.claude/settings.json dosyasına, mevcut olanlara dokunmadan ekler. Kapatıldığında yalnızca bu uygulamanınkiler kaldırılır.",
-        "claude_code_no_controller" => "ENEK5130 aydınlatma denetleyicisi algılanmadı. Bu özellik doğrudan ona yazdığı için bu makinede hiçbir şey yapmaz.",
+        "claude_code_enable_desc" => "Hook'ları {0} dosyasına, mevcut olanlara dokunmadan ekler. Kapatıldığında yalnızca bu uygulamanınkiler kaldırılır.",
+        "claude_code_backend_ene" => "Klavye: ENEK5130 aydınlatma denetleyicisi (hidraw).",
+        "claude_code_backend_wmi" => "Klavye: WMI üzerinden 4 bölgeli klavye (/dev/acer-gkbbl-0).",
+        "claude_code_no_keyboard" => "Desteklenen klavye algılanmadı: ne ENEK5130 denetleyicisi ne de WMI üzerinden 4 bölgeli klavye (/dev/acer-gkbbl-0) var. Bu özellik bu makinede hiçbir şey yapmaz.",
         "claude_code_devices" => "Cihazlar",
         "claude_code_keyboard" => "Klavye",
         "claude_code_cover_logo_desc" => "Logonun desteklemediği efektlerde sabit rengi kullanır.",
@@ -8310,6 +8328,25 @@ mod tests {
     fn the_other_lights_strings_are_in_every_language_and_translated() {
         every_language_has(LIGHTING_OTHER_LIGHTS);
         for key in LIGHTING_OTHER_LIGHTS {
+            for (lang, table) in &TABLES[1..] {
+                assert_ne!(table(key), t_en(key), "{key} in {lang}: {}", table(key));
+            }
+        }
+    }
+
+    /// The Claude Code tab's keys that name the keyboard backend and the hooks file.
+    const CLAUDE_CODE_KEYS: &[&str] = &[
+        "claude_code_enable_desc",
+        "claude_code_backend_ene",
+        "claude_code_backend_wmi",
+        "claude_code_no_keyboard",
+    ];
+
+    #[test]
+    fn the_claude_code_backend_strings_are_in_every_language_and_translated() {
+        every_language_has(CLAUDE_CODE_KEYS);
+        assert!(t_en("claude_code_enable_desc").contains("{0}"));
+        for key in CLAUDE_CODE_KEYS {
             for (lang, table) in &TABLES[1..] {
                 assert_ne!(table(key), t_en(key), "{key} in {lang}: {}", table(key));
             }

@@ -522,7 +522,7 @@ O assistente lê o estado do hardware em tempo real (temperatura, ventoinha, per
 
 ### Iluminação do Claude Code
 
-Transforma o teclado num indicador de status das sessões do [Claude Code](https://docs.claude.com/en/docs/claude-code). Precisa do controlador I2C-HID ENEK5130 (usa só a regra udev do hidraw que o instalador já instala — sem root, sem helper).
+Transforma o teclado num indicador de status das sessões do [Claude Code](https://docs.claude.com/en/docs/claude-code). Precisa do controlador I2C-HID ENEK5130 (usa só a regra udev do hidraw que o instalador já instala — sem root, sem helper) ou, sem ele, do teclado de 4 zonas via WMI dos modelos mais antigos (`/dev/acer-gkbbl-0`, que o módulo do kernel já deixa gravável). A aba do Claude Code mostra qual dos dois vai usar. Com o teclado WMI não há logo da tampa, um efeito que o chassi não roda (Cintilar no PH315-54) aparece como a cor, e o fim da sessão devolve a iluminação do teclado aplicada por último no modo atual.
 
 1. Vá em **Ferramentas → Claude Code** e ative **Ativar hooks do Claude Code**
 2. Escolha os dispositivos que acompanham a sessão (teclado e, quando detectado, o logo da tampa)
