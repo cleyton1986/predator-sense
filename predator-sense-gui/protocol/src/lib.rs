@@ -473,10 +473,17 @@ pub mod helper {
         /// pointing at this app's own staged file is touched), removes the
         /// staged image, and regenerates `grub.cfg` again.
         GrubSplashReset,
+        /// Leaves the Turbo the physical Predator/Turbo key turned on, by
+        /// writing 0 to facer's `turbo_state`. No args. Without it that flag
+        /// stayed 1 after the user picked another mode in the app, and the
+        /// next key press switched Turbo off instead of on. Write-only here,
+        /// same reasoning as `ThermalProfile`: the attribute is
+        /// world-readable, only the write needs root.
+        TurboStateOff,
     }
 
     impl Action {
-        pub const ALL: [Self; 50] = [
+        pub const ALL: [Self; 51] = [
             Self::ApplyCpuProfile,
             Self::SetGovernor,
             Self::SetEpp,
@@ -527,6 +534,7 @@ pub mod helper {
             Self::DiscreteGpuMode,
             Self::GrubSplashApply,
             Self::GrubSplashReset,
+            Self::TurboStateOff,
         ];
 
         pub fn parse(value: &str) -> Option<Self> {
@@ -581,6 +589,7 @@ pub mod helper {
                 "discrete-gpu-mode" => Some(Self::DiscreteGpuMode),
                 "grub-splash-apply" => Some(Self::GrubSplashApply),
                 "grub-splash-reset" => Some(Self::GrubSplashReset),
+                "turbo-state-off" => Some(Self::TurboStateOff),
                 _ => None,
             }
         }
@@ -637,6 +646,7 @@ pub mod helper {
                 Self::DiscreteGpuMode => "discrete-gpu-mode",
                 Self::GrubSplashApply => "grub-splash-apply",
                 Self::GrubSplashReset => "grub-splash-reset",
+                Self::TurboStateOff => "turbo-state-off",
             }
         }
 
@@ -692,6 +702,7 @@ pub mod helper {
                 Self::DiscreteGpuMode => 1,
                 Self::GrubSplashApply => 2,
                 Self::GrubSplashReset => 0,
+                Self::TurboStateOff => 0,
             }
         }
 
@@ -749,6 +760,7 @@ pub mod helper {
                 Self::DiscreteGpuMode => "discrete-gpu-mode 1|2",
                 Self::GrubSplashApply => "grub-splash-apply EXT BASE64",
                 Self::GrubSplashReset => "grub-splash-reset",
+                Self::TurboStateOff => "turbo-state-off",
             }
         }
     }

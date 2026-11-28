@@ -54,6 +54,9 @@ const BACKLIGHT_TIMEOUT: &str = "devices/platform/acer-wmi/backlight_timeout";
 /// UNCONFIRMED on real hardware - see the doc comment on
 /// `HelperAction::DiscreteGpuMode` and `discrete_gpu_mode` in facer.c.
 const DISCRETE_GPU_MODE: &str = "devices/platform/acer-wmi/discrete_gpu_mode";
+/// The flag facer flips on each press of the physical Predator/Turbo key - see
+/// `HelperAction::TurboStateOff` and `turbo_state_store` in facer.c.
+const TURBO_STATE: &str = "devices/platform/acer-wmi/turbo_state";
 // Root-only by kernel design (0400) unlike product_name/board_name (0444),
 // hence a dedicated privileged read instead of the unprivileged sysfs path
 // most other settings-page fields use.
@@ -1180,6 +1183,11 @@ fn run_with_paths(args: &[String], sysfs: &Path, ec: &Path) -> AppResult {
                 )));
             }
             write_attr("discrete-gpu-mode", mode, &sysfs.join(DISCRETE_GPU_MODE))
+        }
+        HelperAction::TurboStateOff => {
+            // Always 0: the driver refuses anything else, so entering Turbo
+            // stays the key's job and cannot be asked for through here.
+            write_attr("turbo-state-off", "0", &sysfs.join(TURBO_STATE))
         }
         HelperAction::BacklightTimeoutRead => {
             let value = read_attr("backlight-timeout", &sysfs.join(BACKLIGHT_TIMEOUT))
@@ -3115,6 +3123,39 @@ mod tests {
             vec!["0".to_string(), "10".to_string()],
             "the floor probe must come first, then the profile's own value"
         );
+    }
+
+    #[test]
+    fn turbo_state_off_writes_zero_to_the_key_flag() {
+        // The state left behind when Turbo came from the key and the user
+        // then picked another mode in the app.
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), TURBO_STATE, "1");
+        let ec = fixture.path().join("unused-ec-device");
+
+        run_with_paths(
+            &[HelperAction::TurboStateOff.as_str().into()],
+            fixture.path(),
+            &ec,
+        )
+        .unwrap();
+
+        assert_eq!(read(fixture.path(), TURBO_STATE), "0");
+    }
+
+    #[test]
+    fn turbo_state_off_takes_no_value_so_it_cannot_turn_turbo_on() {
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), TURBO_STATE, "0");
+        let ec = fixture.path().join("unused-ec-device");
+
+        assert!(run_with_paths(
+            &[HelperAction::TurboStateOff.as_str().into(), "1".into()],
+            fixture.path(),
+            &ec,
+        )
+        .is_err());
+        assert_eq!(read(fixture.path(), TURBO_STATE), "0");
     }
 
     #[test]

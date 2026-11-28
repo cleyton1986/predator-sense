@@ -111,7 +111,7 @@ const SYSFS_ROOT: &str = "/sys";
 const CPUINFO_MIN_FREQ: &str = "cpuinfo_min_freq";
 const CPUINFO_MAX_FREQ: &str = "cpuinfo_max_freq";
 
-/// Read-only sysfs attribute the kernel module exposes for the physical
+/// sysfs attribute the kernel module exposes for the physical
 /// Predator/Turbo keyboard key - see the `turbo_state` patch in
 /// kernel/facer.c. Verified by hand: pressing the key on real hardware
 /// flips this 0->1 (and the WMI call it makes also happens to write the
@@ -130,6 +130,61 @@ const TURBO_BUTTON_SYSFS: &str = "/sys/devices/platform/acer-wmi/turbo_state";
 pub fn get_turbo_button_state() -> Option<bool> {
     let v = fs::read_to_string(TURBO_BUTTON_SYSFS).ok()?;
     Some(v.trim() == "1")
+}
+
+/// Set while this app clears the key's flag itself (see [`leave_key_turbo`]),
+/// so the Turbo key watcher in window.rs can tell that 1->0 apart from a real
+/// key press and does not "restore" over the mode the user just picked.
+static APP_LEFT_KEY_TURBO: AtomicBool = AtomicBool::new(false);
+
+/// Whether a switch to `profile` has to clear the Turbo key's flag: only when
+/// it leaves Turbo and the key had turned Turbo on. `key_state` is
+/// [`get_turbo_button_state`]; `None` (no such attribute) never writes.
+pub(crate) fn leaves_key_turbo(profile: PowerProfile, key_state: Option<bool>) -> bool {
+    profile != PowerProfile::Turbo && key_state == Some(true)
+}
+
+/// Clears the Turbo key's flag when a switch leaves Turbo.
+///
+/// The kernel flips `turbo_state` on each key press and nothing else ever put
+/// it back, so after Turbo was entered with the key and left from the app it
+/// stayed 1 and the next key press switched Turbo *off* - the user had to
+/// press twice to get it back. Best-effort: an older facer.ko without the
+/// writable attribute just keeps the old behaviour, and must never fail the
+/// switch.
+fn leave_key_turbo(profile: PowerProfile) {
+    if !leaves_key_turbo(profile, get_turbo_button_state()) {
+        return;
+    }
+    // Raised before the write, so the watcher can never see the 0 first.
+    APP_LEFT_KEY_TURBO.store(true, Ordering::SeqCst);
+    match crate::hardware::helper::execute(HelperAction::TurboStateOff, &[]) {
+        Ok(()) => crate::hardware::applog::info(&format!(
+            "Turbo key: left by switching to {}, key flag cleared",
+            profile.to_id()
+        )),
+        Err(e) => {
+            APP_LEFT_KEY_TURBO.store(false, Ordering::SeqCst);
+            crate::hardware::applog::error(&format!(
+                "Turbo key: flag not cleared on leaving Turbo for {}: {e}",
+                profile.to_id()
+            ));
+        }
+    }
+}
+
+/// For the Turbo key watcher: whether the 1->0 it just saw was this app
+/// clearing the flag in [`leave_key_turbo`] rather than a key press. Reading it
+/// consumes it.
+pub fn take_app_left_key_turbo() -> bool {
+    APP_LEFT_KEY_TURBO.swap(false, Ordering::SeqCst)
+}
+
+/// For the Turbo key watcher, on a real key press (0->1): a clear that was
+/// never seen as a transition (the watcher's first read already found 0) must
+/// not swallow the next real release.
+pub fn forget_app_left_key_turbo() {
+    APP_LEFT_KEY_TURBO.store(false, Ordering::SeqCst);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1366,6 +1421,10 @@ fn apply_profile(profile: PowerProfile, write: ModeWrite) -> Result<(), String> 
     // gone by the time the switch stops counting as in flight.
     let _forget = ForgetCpuReading;
 
+    // Leaving Turbo from the app leaves the key's Turbo too, so the next key
+    // press turns Turbo on again instead of off.
+    leave_key_turbo(profile);
+
     // First, before this function writes anything of its own.
     //
     // Telling the desktop's power daemon which profile matches this mode makes
@@ -1558,6 +1617,40 @@ mod mode_cycle_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leaving_turbo_clears_the_key_flag_only_when_the_key_set_it() {
+        // The bug: Turbo from the key, then another mode picked in the app.
+        for profile in [
+            PowerProfile::Quiet,
+            PowerProfile::Balanced,
+            PowerProfile::Performance,
+            PowerProfile::Eco,
+        ] {
+            assert!(leaves_key_turbo(profile, Some(true)), "{profile:?}");
+            // Already off: nothing to clear, no privileged call.
+            assert!(!leaves_key_turbo(profile, Some(false)), "{profile:?}");
+            // No attribute on this kernel module or model.
+            assert!(!leaves_key_turbo(profile, None), "{profile:?}");
+        }
+        // Entering or staying in Turbo never touches the key's flag.
+        for key in [Some(true), Some(false), None] {
+            assert!(!leaves_key_turbo(PowerProfile::Turbo, key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_key_watcher_sees_an_app_clear_once_and_a_real_press_forgets_it() {
+        APP_LEFT_KEY_TURBO.store(true, Ordering::SeqCst);
+        assert!(take_app_left_key_turbo(), "the 1->0 the app caused");
+        assert!(!take_app_left_key_turbo(), "a later real release restores");
+
+        // A clear the watcher never saw as 1->0 must not swallow the release
+        // after the next real press.
+        APP_LEFT_KEY_TURBO.store(true, Ordering::SeqCst);
+        forget_app_left_key_turbo();
+        assert!(!take_app_left_key_turbo());
+    }
+
     #[test]
     fn windows_static_index_follows_the_official_table_and_the_supported_mask() {
         let all = [0u8, 1, 4, 5, 6];

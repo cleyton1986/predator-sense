@@ -3844,19 +3844,52 @@ static int acer_get_fan_speed(int fan)
  */
 
 /*
- * Read-only sysfs attribute exposing turbo_state to userspace. The physical
+ * sysfs attribute exposing turbo_state to userspace. The physical
  * Predator/Turbo key toggles this entirely inside the kernel via WMI
  * (fan mode, overclock, LED) with no input event reported and no change to
  * the standard cpufreq governor/EPP files, so userspace previously had no
- * way at all to know the key had been pressed. Read-only and best-effort:
- * if creating it fails, the driver still loads and works exactly as before,
- * just without this one extra attribute.
+ * way at all to know the key had been pressed. Best-effort: if creating it
+ * fails, the driver still loads and works exactly as before, just without
+ * this one extra attribute.
  */
 static ssize_t turbo_state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	return sysfs_emit(buf, "%d\n", turbo_state);
 }
-static DEVICE_ATTR_RO(turbo_state);
+
+/*
+ * Writing 0 leaves the key's Turbo. Nothing else ever cleared turbo_state:
+ * when Turbo was entered with the key and left by picking another mode in
+ * Predator Sense, it stayed 1, so the next key press took the "off" branch of
+ * acer_toggle_turbo() and the user had to press twice to get Turbo back.
+ *
+ * Only 0 is accepted. Entering Turbo stays the key's job, and a write while
+ * already 0 changes nothing. The LED and the overclock are put back exactly as
+ * the key's "off" branch does; the fan is not, because userspace has already
+ * applied the fan plan of the mode it is switching to, and a WMI fan write
+ * here would undo it behind its back.
+ */
+static ssize_t turbo_state_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	u8 value;
+
+	if (kstrtou8(buf, 0, &value) || value != 0)
+		return -EINVAL;
+
+	if (turbo_state) {
+		turbo_state = 0;
+		/* Turn off turbo led */
+		WMID_gaming_set_u64(0x1, ACER_CAP_TURBO_LED);
+
+		/* Set OC to normal */
+		WMID_gaming_set_u64(0x5, ACER_CAP_TURBO_OC);
+		WMID_gaming_set_u64(0x7, ACER_CAP_TURBO_OC);
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(turbo_state);
 
 /*
  * Keyboard backlight auto-off timer (turns the keyboard backlight off after
