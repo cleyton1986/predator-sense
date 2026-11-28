@@ -506,29 +506,35 @@ fn shell_quote(text: &str) -> String {
 }
 
 /// Drops this app's hooks from a Claude Code settings document, along with any
-/// matcher group or event they leave empty. Every other hook is kept as is.
+/// matcher group, event or `hooks` key that only they filled. Every other hook,
+/// and anything the user left empty themselves, is kept as is.
 fn remove_our_hooks(root: &mut Value) {
     let Some(events) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
         return;
     };
-    for groups in events.values_mut() {
+    let mut emptied = Vec::new();
+    for (event, groups) in events.iter_mut() {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
-        for group in groups.iter_mut() {
-            if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                hooks.retain(|hook| !is_our_hook(hook));
-            }
-        }
-        groups.retain(|group| {
-            group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|hooks| !hooks.is_empty())
+        let before = groups.len();
+        groups.retain_mut(|group| {
+            let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let count = hooks.len();
+            hooks.retain(|hook| !is_our_hook(hook));
+            !hooks.is_empty() || hooks.len() == count
         });
+        if groups.is_empty() && groups.len() < before {
+            emptied.push(event.clone());
+        }
     }
-    events.retain(|_, groups| groups.as_array().is_none_or(|groups| !groups.is_empty()));
-    if events.is_empty() {
+    let removed_any = !emptied.is_empty();
+    for event in emptied {
+        events.shift_remove(&event);
+    }
+    if removed_any && events.is_empty() {
         if let Some(root) = root.as_object_mut() {
             // `shift_remove`, not `remove`: with `preserve_order` a plain
             // remove swaps the last key into this slot and reorders the file.
@@ -956,7 +962,8 @@ mod tests {
     #[test]
     fn turning_the_hooks_on_and_off_gives_back_the_same_bytes_in_the_same_order() {
         // Keys out of alphabetical order at every level, "hooks" in the middle
-        // and one of this app's events ("Stop") already used by the user.
+        // one of this app's events ("Stop") already used by the user, and an
+        // empty event and matcher group the user left there themselves.
         let original = r#"{
   "permissions": {
     "deny": [],
@@ -975,6 +982,13 @@ mod tests {
             "command": "notify-send done"
           }
         ]
+      }
+    ],
+    "PreCompact": [],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": []
       }
     ]
   },
