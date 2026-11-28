@@ -3328,3 +3328,5 @@ mod keyboard_tests {
         assert_eq!(reports[7][60..], [0, 127, 128, 127 ^ 0x55]);
     }
 }
+
+pub mod sunrex;
