@@ -501,8 +501,8 @@ fn t_pt(key: &str) -> &str {
         "debug_logging_desc" => "Grava eventos em ~/.local/share/predator-sense/ (app.log, daemon.log) para diagnóstico remoto. Desligado por padrão.",
         "keep_fan_auto_in_performance" => "Manter ventoinha em Auto no Performance/Turbo",
         "keep_fan_auto_in_performance_desc" => "Por padrão, Performance e Turbo colocam a ventoinha no máximo (igual a tecla física Predator/Turbo). Ligue pra vincular esses dois modos à curva automática, aceitando temperatura mais alta em troca de menos ruído. Só esses dois modos mudam; o plano de ventoinha dos outros continua como está.",
-        "manage_cpu_power" => "Gerenciar CPU (governor/EPP)",
-        "manage_cpu_power_desc" => "Por padrão, cada modo (Silencioso/Balanceado/Performance/Turbo) também ajusta o governor, EPP, turbo e min_perf_pct da CPU. Desligue se você usa outra ferramenta pra isso (como o tuned) e ela está entrando em conflito com o app, os outros efeitos do modo (perfil térmico, ventoinha, limite de watts da GPU) continuam funcionando normalmente.",
+        "manage_cpu_power" => "Gerenciar CPU (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "Por padrão, cada modo (Silencioso/Balanceado/Performance/Turbo) também ajusta o governor, EPP, turbo e min_perf_pct da CPU. Desligue se você usa outra ferramenta pra isso (como o tuned) e ela está entrando em conflito com o app, os outros efeitos do modo (perfil térmico, ventoinha, limite de watts da GPU) continuam funcionando normalmente. Desligado, o app também deixa o Turbo Boost como você configurou.",
         "ai_assistant_title" => "Assistente de IA (beta)",
         "ai_assistant_desc" => "Recurso opt-in: a app envia snapshots do estado do hardware pra um modelo Ollama local e ele responde com comentários e/ou UMA das ações já existentes e validadas deste app. Nunca acessa hardware/EC diretamente. Requer o Ollama rodando localmente.",
         "ai_assistant_enable" => "Ativar assistente de IA",
@@ -1341,8 +1341,8 @@ fn t_en(key: &str) -> &str {
         "debug_logging_desc" => "Writes events to ~/.local/share/predator-sense/ (app.log, daemon.log) for remote troubleshooting. Off by default.",
         "keep_fan_auto_in_performance" => "Keep fan on Auto in Performance/Turbo",
         "keep_fan_auto_in_performance_desc" => "By default Performance and Turbo set the fan to Max (matching the physical Predator/Turbo key). Turn this on to bind those two modes to the automatic fan curve instead, trading a bit more heat for less noise. Only those two modes change; the fan plan of every other mode stays as it is.",
-        "manage_cpu_power" => "Manage CPU power (governor/EPP)",
-        "manage_cpu_power_desc" => "By default, every mode (Quiet/Balanced/Performance/Turbo) also sets the CPU governor, EPP, turbo and min_perf_pct. Turn this off if you use another tool for that (like tuned) and it's fighting with this app - every other effect of the mode (thermal profile, fan, GPU wattage limit) keeps working as usual.",
+        "manage_cpu_power" => "Manage CPU power (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "By default, every mode (Quiet/Balanced/Performance/Turbo) also sets the CPU governor, EPP, turbo and min_perf_pct. Turn this off if you use another tool for that (like tuned) and it's fighting with this app - every other effect of the mode (thermal profile, fan, GPU wattage limit) keeps working as usual. When off, the app also leaves Turbo Boost the way you set it.",
         "ai_assistant_title" => "AI Assistant (beta)",
         "ai_assistant_desc" => "Opt-in feature: the app sends hardware state snapshots to a local Ollama model and it replies with commentary and/or ONE of this app's existing, already-validated actions. Never touches raw hardware/EC. Requires Ollama running locally.",
         "ai_assistant_enable" => "Enable AI assistant",
@@ -2181,8 +2181,8 @@ fn t_es(key: &str) -> &str {
         "debug_logging_desc" => "Escribe eventos en ~/.local/share/predator-sense/ (app.log, daemon.log) para solución de problemas remota. Desactivado por defecto.",
         "keep_fan_auto_in_performance" => "Mantener ventilador en Automático en Rendimiento/Turbo",
         "keep_fan_auto_in_performance_desc" => "Por defecto, Rendimiento y Turbo ponen el ventilador al máximo (igual que la tecla física Predator/Turbo). Active esto para vincular esos dos perfiles a la curva automática del ventilador, sacrificando algo más de calor por menos ruido. Solo cambian esos dos perfiles; el plan de ventilador de los demás se mantiene.",
-        "manage_cpu_power" => "Gestionar la energía de la CPU (governor/EPP)",
-        "manage_cpu_power_desc" => "Por defecto, cada modo (Silencioso/Equilibrado/Rendimiento/Turbo) también ajusta el governor, EPP, turbo y min_perf_pct de la CPU. Desactive esto si usa otra herramienta para eso (como tuned) y está entrando en conflicto con la app, los demás efectos del modo (perfil térmico, ventilador, límite de vatios de la GPU) siguen funcionando normalmente.",
+        "manage_cpu_power" => "Gestionar la energía de la CPU (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "Por defecto, cada modo (Silencioso/Equilibrado/Rendimiento/Turbo) también ajusta el governor, EPP, turbo y min_perf_pct de la CPU. Desactive esto si usa otra herramienta para eso (como tuned) y está entrando en conflicto con la app, los demás efectos del modo (perfil térmico, ventilador, límite de vatios de la GPU) siguen funcionando normalmente. Desactivado, la app también deja el Turbo Boost como usted lo configuró.",
         "ai_assistant_title" => "Asistente de IA (beta)",
         "ai_assistant_desc" => "Función opcional: la aplicación envía instantáneas del estado del hardware a un modelo Ollama local, que responde con comentarios y/o UNA de las acciones ya existentes y validadas de esta aplicación. Nunca toca directamente el hardware/EC. Requiere que Ollama esté ejecutándose localmente.",
         "ai_assistant_enable" => "Activar asistente de IA",
@@ -3020,8 +3020,8 @@ fn t_zh(key: &str) -> &str {
         "debug_logging_desc" => "将事件写入 ~/.local/share/predator-sense/（app.log、daemon.log）以便远程排查问题。默认关闭。",
         "keep_fan_auto_in_performance" => "在性能/极速模式下保持风扇自动",
         "keep_fan_auto_in_performance_desc" => "默认情况下，性能和极速模式会把风扇设为最大（与物理 Predator/Turbo 键行为一致）。开启此选项可将这两个模式改为使用自动风扇曲线，以略高的温度换取更低的噪音。只有这两个模式会改变，其他模式的风扇方案保持不变。",
-        "manage_cpu_power" => "管理 CPU 电源 (governor/EPP)",
-        "manage_cpu_power_desc" => "默认情况下，每种模式（安静/均衡/性能/极速）都会同时设置 CPU 的 governor、EPP、turbo 和 min_perf_pct。如果你使用其他工具（例如 tuned）管理这些设置并与本应用冲突，可以关闭此选项；模式的其他效果（散热配置、风扇、GPU 功耗限制）仍会照常生效。",
+        "manage_cpu_power" => "管理 CPU 电源 (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "默认情况下，每种模式（安静/均衡/性能/极速）都会同时设置 CPU 的 governor、EPP、turbo 和 min_perf_pct。如果你使用其他工具（例如 tuned）管理这些设置并与本应用冲突，可以关闭此选项；模式的其他效果（散热配置、风扇、GPU 功耗限制）仍会照常生效。关闭后，应用也会保留你自己设置的 Turbo Boost 状态。",
         "ai_assistant_title" => "AI 助手（测试版）",
         "ai_assistant_desc" => "可选功能：应用会将硬件状态快照发送给本地 Ollama 模型，模型会回复说明和/或本应用已有的、经过验证的某一项操作。绝不会直接操作硬件/EC。需要本地运行 Ollama。",
         "ai_assistant_enable" => "启用 AI 助手",
@@ -3859,8 +3859,8 @@ fn t_ja(key: &str) -> &str {
         "debug_logging_desc" => "リモートでのトラブルシューティング用に、イベントを~/.local/share/predator-sense/ (app.log、daemon.log) に書き込みます。デフォルトではオフです。",
         "keep_fan_auto_in_performance" => "パフォーマンス/ターボモードでもファンを自動のままにする",
         "keep_fan_auto_in_performance_desc" => "デフォルトでは、パフォーマンスとターボはファンを最大に設定します(物理Predator/ターボキーと同じ挙動)。これをオンにすると、その2つのモードを自動ファンカーブに切り替え、多少発熱が増える代わりに静音性を優先します。変わるのはその2つのモードだけで、他のモードのファン設定はそのままです。",
-        "manage_cpu_power" => "CPU電源管理 (governor/EPP)",
-        "manage_cpu_power_desc" => "デフォルトでは、各モード(静音/バランス/パフォーマンス/ターボ)は CPU の governor、EPP、ターボ、min_perf_pct も設定します。tuned など別のツールでこれを管理していてアプリと競合する場合はオフにしてください。モードの他の効果(サーマルプロファイル、ファン、GPU 電力制限)は通常どおり機能します。",
+        "manage_cpu_power" => "CPU電源管理 (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "デフォルトでは、各モード(静音/バランス/パフォーマンス/ターボ)は CPU の governor、EPP、ターボ、min_perf_pct も設定します。tuned など別のツールでこれを管理していてアプリと競合する場合はオフにしてください。モードの他の効果(サーマルプロファイル、ファン、GPU 電力制限)は通常どおり機能します。オフの場合、Turbo Boost もご自身の設定のまま変更しません。",
         "ai_assistant_title" => "AIアシスタント (ベータ)",
         "ai_assistant_desc" => "オプトイン機能: アプリはハードウェアの状態スナップショットをローカルのOllamaモデルに送信し、モデルはコメントや、このアプリ既存の検証済みアクションのうち1つを返します。生のハードウェア/ECには一切触れません。ローカルでOllamaが動作している必要があります。",
         "ai_assistant_enable" => "AIアシスタントを有効化",
@@ -4698,8 +4698,8 @@ fn t_ru(key: &str) -> &str {
         "debug_logging_desc" => "Записывает события в ~/.local/share/predator-sense/ (app.log, daemon.log) для удалённой диагностики. По умолчанию отключено.",
         "keep_fan_auto_in_performance" => "Оставлять вентилятор в режиме «Авто» в Performance/Turbo",
         "keep_fan_auto_in_performance_desc" => "По умолчанию Performance и Turbo переводят вентилятор в режим «Максимум» (как и физическая клавиша Predator/Turbo). Включите эту опцию, чтобы привязать эти два режима к автоматической кривой вентилятора, ценой немного большего нагрева, но меньшего шума. Меняются только эти два режима; план вентилятора остальных режимов остаётся прежним.",
-        "manage_cpu_power" => "Управлять питанием CPU (governor/EPP)",
-        "manage_cpu_power_desc" => "По умолчанию каждый режим (Тихий/Сбалансированный/Производительность/Турбо) также задаёт governor, EPP, turbo и min_perf_pct процессора. Отключите это, если для этого вы используете другой инструмент (например, tuned) и он конфликтует с приложением — остальные эффекты режима (термопрофиль, вентилятор, лимит мощности GPU) продолжат работать как обычно.",
+        "manage_cpu_power" => "Управлять питанием CPU (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "По умолчанию каждый режим (Тихий/Сбалансированный/Производительность/Турбо) также задаёт governor, EPP, turbo и min_perf_pct процессора. Отключите это, если для этого вы используете другой инструмент (например, tuned) и он конфликтует с приложением — остальные эффекты режима (термопрофиль, вентилятор, лимит мощности GPU) продолжат работать как обычно. Когда опция выключена, приложение также оставляет Turbo Boost в том состоянии, которое вы задали.",
         "ai_assistant_title" => "ИИ-ассистент (бета)",
         "ai_assistant_desc" => "Функция с явным включением: приложение отправляет снимки состояния оборудования локальной модели Ollama, которая отвечает комментарием и/или ОДНИМ из уже существующих, проверенных действий приложения. Никогда не обращается к оборудованию/EC напрямую. Требует локально запущенный Ollama.",
         "ai_assistant_enable" => "Включить ИИ-ассистента",
@@ -5537,8 +5537,8 @@ fn t_de(key: &str) -> &str {
         "debug_logging_desc" => "Schreibt Ereignisse nach ~/.local/share/predator-sense/ (app.log, daemon.log) für Fernanalyse. Standardmäßig deaktiviert.",
         "keep_fan_auto_in_performance" => "Lüfter in Leistung/Turbo auf Automatisch belassen",
         "keep_fan_auto_in_performance_desc" => "Standardmäßig setzen Leistung und Turbo den Lüfter auf Max (wie die physische Predator/Turbo-Taste). Aktivieren Sie dies, um diese beiden Modi stattdessen an die automatische Lüfterkurve zu binden, auf Kosten etwas mehr Wärme für weniger Lärm. Nur diese beiden Modi ändern sich; der Lüfterplan aller anderen Modi bleibt unverändert.",
-        "manage_cpu_power" => "CPU-Energieverwaltung (Governor/EPP)",
-        "manage_cpu_power_desc" => "Standardmäßig legt jeder Modus (Leise/Ausgeglichen/Leistung/Turbo) auch Governor, EPP, Turbo und min_perf_pct der CPU fest. Schalten Sie dies aus, wenn Sie dafür ein anderes Tool verwenden (z. B. tuned) und es zu Konflikten mit dieser App kommt - die übrigen Effekte des Modus (thermisches Profil, Lüfter, GPU-Wattlimit) funktionieren weiterhin wie gewohnt.",
+        "manage_cpu_power" => "CPU-Energieverwaltung (Governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "Standardmäßig legt jeder Modus (Leise/Ausgeglichen/Leistung/Turbo) auch Governor, EPP, Turbo und min_perf_pct der CPU fest. Schalten Sie dies aus, wenn Sie dafür ein anderes Tool verwenden (z. B. tuned) und es zu Konflikten mit dieser App kommt - die übrigen Effekte des Modus (thermisches Profil, Lüfter, GPU-Wattlimit) funktionieren weiterhin wie gewohnt. Wenn ausgeschaltet, lässt die App auch Turbo Boost so, wie Sie es eingestellt haben.",
         "ai_assistant_title" => "KI-Assistent (Beta)",
         "ai_assistant_desc" => "Opt-in-Funktion: Die App sendet Momentaufnahmen des Hardwarezustands an ein lokales Ollama-Modell, das mit Kommentaren und/oder EINER der vorhandenen, bereits validierten Aktionen dieser App antwortet. Greift nie direkt auf Hardware/EC zu. Erfordert lokal laufendes Ollama.",
         "ai_assistant_enable" => "KI-Assistent aktivieren",
@@ -6304,8 +6304,8 @@ fn t_it(key: &str) -> &str {
         "debug_logging_desc" => "Scrive gli eventi in ~/.local/share/predator-sense/ (app.log, daemon.log) per la risoluzione dei problemi da remoto. Disattivato per impostazione predefinita.",
         "keep_fan_auto_in_performance" => "Mantieni le ventole in Automatica in Prestazioni/Turbo",
         "keep_fan_auto_in_performance_desc" => "Per impostazione predefinita, Prestazioni e Turbo portano le ventole al Max (come il tasto fisico Predator/Turbo). Attiva questa opzione per associare quei due profili alla curva automatica, scambiando un po' più calore con meno rumore. Cambiano solo quei due profili; il piano ventole degli altri resta invariato.",
-        "manage_cpu_power" => "Gestisci l'alimentazione della CPU (governor/EPP)",
-        "manage_cpu_power_desc" => "Per impostazione predefinita, ogni modalità (Silenziosa/Bilanciata/Prestazioni/Turbo) imposta anche governor, EPP, turbo e min_perf_pct della CPU. Disattiva questa opzione se usi un altro strumento per farlo (come tuned) e sta entrando in conflitto con l'app: gli altri effetti della modalità (profilo termico, ventola, limite watt della GPU) continueranno a funzionare normalmente.",
+        "manage_cpu_power" => "Gestisci l'alimentazione della CPU (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "Per impostazione predefinita, ogni modalità (Silenziosa/Bilanciata/Prestazioni/Turbo) imposta anche governor, EPP, turbo e min_perf_pct della CPU. Disattiva questa opzione se usi un altro strumento per farlo (come tuned) e sta entrando in conflitto con l'app: gli altri effetti della modalità (profilo termico, ventola, limite watt della GPU) continueranno a funzionare normalmente. Se disattivata, l'app lascia anche il Turbo Boost come lo hai impostato.",
         "ai_assistant_title" => "Assistente IA (beta)",
         "ai_assistant_desc" => "Funzione opzionale: l'app invia istantanee dello stato hardware a un modello Ollama locale, che risponde con commenti e/o UNA delle azioni già esistenti e validate dell'app. Non tocca mai direttamente l'hardware/EC. Richiede Ollama in esecuzione in locale.",
         "ai_assistant_enable" => "Abilita assistente IA",
@@ -7144,8 +7144,8 @@ fn t_tr(key: &str) -> &str {
         "debug_logging_desc" => "Uzaktan sorun giderme için olayları ~/.local/share/predator-sense/ (app.log, daemon.log) dizinine yazar. Varsayılan olarak kapalıdır.",
         "keep_fan_auto_in_performance" => "Performans/Turbo'da fanı Otomatik'te tut",
         "keep_fan_auto_in_performance_desc" => "Varsayılan olarak Performans ve Turbo fanı Maks'a ayarlar (fiziksel Predator/Turbo tuşuyla eşleşir). Bu iki modu otomatik fan eğrisine bağlamak için bunu açın; biraz daha fazla ısı karşılığında daha az gürültü elde edersiniz. Yalnızca bu iki mod değişir; diğer modların fan planı olduğu gibi kalır.",
-        "manage_cpu_power" => "CPU güç yönetimi (governor/EPP)",
-        "manage_cpu_power_desc" => "Varsayılan olarak her mod (Sessiz/Dengeli/Performans/Turbo) CPU governor, EPP, turbo ve min_perf_pct değerlerini de ayarlar. Bunun için başka bir araç kullanıyorsanız (tuned gibi) ve uygulamayla çakışıyorsa bunu kapatın; modun diğer etkileri (termal profil, fan, GPU watt limiti) her zamanki gibi çalışmaya devam eder.",
+        "manage_cpu_power" => "CPU güç yönetimi (governor/EPP/Turbo Boost)",
+        "manage_cpu_power_desc" => "Varsayılan olarak her mod (Sessiz/Dengeli/Performans/Turbo) CPU governor, EPP, turbo ve min_perf_pct değerlerini de ayarlar. Bunun için başka bir araç kullanıyorsanız (tuned gibi) ve uygulamayla çakışıyorsa bunu kapatın; modun diğer etkileri (termal profil, fan, GPU watt limiti) her zamanki gibi çalışmaya devam eder. Kapalıyken uygulama Turbo Boost ayarını da sizin bıraktığınız gibi korur.",
         "ai_assistant_title" => "Yapay Zeka Asistanı (beta)",
         "ai_assistant_desc" => "Katılımlı özellik: uygulama donanım durumu anlık görüntülerini yerel bir Ollama modeline gönderir ve model yorum ve/veya uygulamanın mevcut, zaten doğrulanmış eylemlerinden BİRİYLE yanıt verir. Ham donanıma/EC'ye asla dokunmaz. Yerel olarak çalışan Ollama gerektirir.",
         "ai_assistant_enable" => "Yapay zeka asistanını etkinleştir",
@@ -8090,5 +8090,22 @@ mod tests {
         assert_eq!(t_en("fan_band_above"), "{0} °C and up");
         assert_eq!(t_pt("fan_undo"), "Desfazer");
         assert_eq!(t_pt("fan_band_above"), "{0} °C ou mais");
+    }
+
+    /// Issue #103: people looking for Turbo Boost did not find this switch
+    /// because its label only named the governor and EPP. Every language must
+    /// name Turbo Boost on the label and in the description.
+    #[test]
+    fn the_cpu_power_switch_names_turbo_boost_in_every_language() {
+        for (lang, table) in TABLES {
+            assert!(
+                table("manage_cpu_power").contains("Turbo Boost"),
+                "manage_cpu_power in {lang} does not name Turbo Boost"
+            );
+            assert!(
+                table("manage_cpu_power_desc").contains("Turbo Boost"),
+                "manage_cpu_power_desc in {lang} does not name Turbo Boost"
+            );
+        }
     }
 }

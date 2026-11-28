@@ -382,6 +382,10 @@ fn settings_for(p: PowerProfile) -> ProfileSettings {
             no_turbo: false,
         },
         PowerProfile::Performance => ProfileSettings {
+            // On active intel_pstate with HWP, plan_for() swaps this for the
+            // powersave policy + EPP performance (the performance policy locks
+            // EPP to 0). See the comment there; this value only applies
+            // without HWP.
             governor: CpuGovernor::Performance,
             epp: EnergyPreference::Performance,
             gpu_watts: 100,
@@ -389,6 +393,10 @@ fn settings_for(p: PowerProfile) -> ProfileSettings {
             no_turbo: false,
         },
         PowerProfile::Turbo => ProfileSettings {
+            // On active intel_pstate with HWP, plan_for() swaps this for the
+            // powersave policy + EPP performance (the performance policy locks
+            // EPP to 0). See the comment there; this value only applies
+            // without HWP.
             governor: CpuGovernor::Performance,
             epp: EnergyPreference::Performance,
             gpu_watts: 110,
