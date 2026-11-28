@@ -123,7 +123,7 @@ Inspired by and based on the [acer-predator-turbo-and-rgb-keyboard-linux-module]
 | **GPU Dashboard** | NVIDIA metrics: temperature, utilization, VRAM, clocks, power draw, PCIe info with live graphs, plus a **power limit (TGP) slider** |
 | **Graphs** | Detailed CPU and GPU history charts with min/max tracking |
 | **AI Assistant** 🧪 | Local, opt-in AI assistant powered by [Ollama](https://ollama.com) — reads live hardware state and suggests or applies changes through a fixed, already-validated set of actions (thermal profile, fan mode, CoolBoost, RGB, GPU power limit, battery). Chat, model manager (download/select), live resource/VRAM monitor and a persistent action log. Auto-apply or always-confirm, your choice. Requires Ollama installed separately — see [AI Assistant](#ai-assistant-beta) below |
-| **Claude Code lighting** | The keyboard (and optionally the cover logo) shows what a [Claude Code](https://docs.claude.com/en/docs/claude-code) session is doing — working, waiting for your answer, done, or hit a usage limit — with an effect, color, speed and optional sound per state. ENEK5130 hardware; see [Claude Code lighting](#claude-code-lighting) |
+| **Claude Code lighting** | The keyboard (and optionally the cover logo) shows what a [Claude Code](https://docs.claude.com/en/docs/claude-code) session is doing (working, waiting for your answer, done, or hit a usage limit) with an effect, color, speed and optional sound per state. ENEK5130 hardware; see [Claude Code lighting](#claude-code-lighting) |
 | **Auto capability detection** | Detects what each model supports and adapts the UI — unsupported features are shown as "not available on this model" instead of erroring. Supported features are listed in Settings |
 | **Temperature alerts** | Desktop notification when CPU/GPU exceed 90°C (works in the tray) |
 | **Auto power profile** | Switches profile automatically on AC/battery change — target profile for each state is configurable in Settings (default: Performance on AC, Balanced on battery) |
@@ -519,7 +519,7 @@ The assistant reads live hardware state (temperature, fan, thermal profile, batt
 
 ### Claude Code lighting
 
-Turns the keyboard into a status light for [Claude Code](https://docs.claude.com/en/docs/claude-code) sessions. Needs the ENEK5130 I2C-HID controller (the hidraw udev rule the installer already ships is all it uses — no root, no helper).
+Turns the keyboard into a status light for [Claude Code](https://docs.claude.com/en/docs/claude-code) sessions. Needs the ENEK5130 I2C-HID controller (the hidraw udev rule the installer already ships is all it uses: no root, no helper).
 
 1. Go to **Tools → Claude Code** and turn on **Enable Claude Code hooks**
 2. Pick the devices that should follow the session (keyboard, and the cover logo where detected)
@@ -531,7 +531,7 @@ Turns the keyboard into a status light for [Claude Code](https://docs.claude.com
 | `PreToolUse` (`AskUserQuestion`), `Notification` (`permission_prompt`) | Waiting | orange |
 | `Stop` | Done | green |
 | `StopFailure` (`rate_limit\|billing_error`) | Limit | red |
-| `SessionEnd` | off — restores the lighting saved on the Lighting page | |
+| `SessionEnd` | off: restores the lighting saved on the Lighting page | |
 
 The hooks are added to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) next to any you already have; turning the switch off removes only this app's. The file keeps its permissions, a symlinked one stays a symlink (its target is what gets edited), and the first edit leaves a `settings.json.bak` next to it (never overwritten afterwards). Each hook runs `predator-sense --claude-code-hook <state>`, which writes the controller in a few milliseconds and exits before any GTK or D-Bus setup, so the app window does not need to be open. Repeated events for the state already showing write nothing, so animated effects are not restarted after every tool call. Hooks always exit 0: a lighting problem never blocks a Claude Code action. Uninstalling Predator Sense removes the hooks too. If the app runs from a location that can be changed without root (a build directory, say), the page warns about it, since the hooks run that exact file on every event.
 
