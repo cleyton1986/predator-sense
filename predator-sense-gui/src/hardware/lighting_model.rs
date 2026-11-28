@@ -1573,7 +1573,12 @@ mod tests {
             .expect("an object keyed by mode id")
             .keys()
             .collect();
-        assert_eq!(keys, ["balanced", "eco", "performance", "quiet", "turbo"]);
+        // The order config.json has: the modes' own order, as the map holds them.
+        assert_eq!(keys, ["eco", "quiet", "balanced", "performance", "turbo"]);
+        let pretty = serde_json::to_string_pretty(&cfg).expect("json");
+        let at = |id: &str| pretty.find(&format!("\"{id}\": {{")).expect("a mode");
+        assert!(at("eco") < at("quiet") && at("quiet") < at("balanced"));
+        assert!(at("balanced") < at("performance") && at("performance") < at("turbo"));
         assert_eq!(value["lighting_modes"]["quiet"]["setup"]["kind"], "manual");
     }
 
