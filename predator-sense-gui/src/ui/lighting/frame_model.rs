@@ -72,7 +72,7 @@ fn all_off(setup: &LightingSetup, hw: &Hardware) -> bool {
             states.push(keyboard.effect == Effect::Off);
         }
     }
-    // The one-colour keyboard's Off; the Helios 300 keyboard has none.
+    // The one-colour keyboard's Off; the Helios 300 keyboard has no Off tile (below).
     if hw.keyboard == Some(KeyboardKind::OneColour) {
         if let Some(keyboard) = m.magic_keyboard {
             states.push(keyboard.effect == crate::hardware::magic_rgb::KeyboardEffect::Off);
@@ -84,6 +84,16 @@ fn all_off(setup: &LightingSetup, hw: &Hardware) -> bool {
     if hw.keyboard == Some(KeyboardKind::Zones4) {
         if let Some(keyboard) = &m.four_zone_keyboard {
             states.push(keyboard.is_off());
+        }
+    }
+    // The Helios 300 keyboard has no Off effect: it is dark only at brightness 0, the level
+    // the plan writes to it (`palette_brightness` at the setup's keyboard brightness).
+    // Without its state here, a lit palette keyboard beside an off logo or bar made the
+    // mode read "Off".
+    if hw.keyboard == Some(KeyboardKind::Palette) {
+        if let Some(keyboard) = &m.palette_keyboard {
+            let written = lighting_model::palette_brightness(keyboard, setup.brightness.keyboard);
+            states.push(written == 0);
         }
     }
     if hw.bar.is_some() {
@@ -1396,6 +1406,65 @@ mod tests {
         assert_eq!(
             shows(
                 &lighting(None, false, setup(Some(zones(100, true)), false)),
+                &per_key_hw
+            ),
+            Shows::Off
+        );
+    }
+
+    /// A lit Helios 300 (palette) keyboard keeps the mode from reading "Off" when only the
+    /// logo is off; at keyboard brightness 0, its only dark state, it counts as off.
+    #[test]
+    fn a_lit_palette_keyboard_keeps_the_mode_from_reading_off() {
+        use crate::config::{ChiconyRgbState, CoverLogoSettings};
+        use crate::hardware::lighting_model::ManualSetup;
+        let hw = Hardware {
+            keyboard: Some(KeyboardKind::Palette),
+            bar: None,
+            logo: Some(LogoKind::Ene),
+        };
+        let palette = |brightness| ChiconyRgbState {
+            effect: 2,
+            color: 5,
+            brightness,
+            speed: 0,
+        };
+        let setup = |keyboard: Option<ChiconyRgbState>, logo_on| {
+            LightingSetup::from_manual(ManualSetup {
+                palette_keyboard: keyboard,
+                cover_logo: Some(CoverLogoSettings {
+                    enabled: logo_on,
+                    ..CoverLogoSettings::default()
+                }),
+                ..ManualSetup::default()
+            })
+        };
+        let shown = |s| shows(&lighting(None, false, s), &hw);
+        // Keyboard lit, logo off: the keyboard is on.
+        assert_eq!(shown(setup(Some(palette(255)), false)), Shows::Manual);
+        assert_eq!(shown(setup(Some(palette(77)), false)), Shows::Manual);
+        // Keyboard at brightness 0 and logo off: everything is off.
+        assert_eq!(shown(setup(Some(palette(0)), false)), Shows::Off);
+        // The setup's keyboard brightness is what reaches the keyboard: the slider at 0
+        // darkens a state saved lit, and above 0 lights one saved dark.
+        let mut dimmed = setup(Some(palette(255)), false);
+        dimmed.brightness.keyboard = 0;
+        assert_eq!(shown(dimmed), Shows::Off);
+        let mut raised = setup(Some(palette(0)), false);
+        raised.brightness.keyboard = 40;
+        assert_eq!(shown(raised), Shows::Manual);
+        // Keyboard dark, logo on: not off.
+        assert_eq!(shown(setup(Some(palette(0)), true)), Shows::Manual);
+        // No keyboard state held: only the logo counts, as before.
+        assert_eq!(shown(setup(None, false)), Shows::Off);
+        // Another machine's keyboard kind ignores the palette state.
+        let per_key_hw = Hardware {
+            keyboard: Some(KeyboardKind::PerKey),
+            ..hw
+        };
+        assert_eq!(
+            shows(
+                &lighting(None, false, setup(Some(palette(255)), false)),
                 &per_key_hw
             ),
             Shows::Off
