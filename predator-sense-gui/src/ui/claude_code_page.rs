@@ -47,9 +47,13 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
 
     let enable_row = adw::SwitchRow::new();
     enable_row.set_title(t("claude_code_enable"));
+    // The subtitle is Pango markup: the path comes from CLAUDE_CONFIG_DIR or $HOME
+    // and may hold `&` or `<`, so it is escaped before it goes in.
     enable_row.set_subtitle(&tf(
         "claude_code_enable_desc",
-        &[&claude_code::claude_settings_path().to_string_lossy()],
+        &[&glib::markup_escape_text(
+            &claude_code::claude_settings_path().to_string_lossy(),
+        )],
     ));
     enable_row.set_active(claude_code::hooks_installed());
     {
@@ -323,7 +327,8 @@ fn show_sound(combo: &adw::ComboRow, sound: &Option<String>) {
         Some(path) => (SOUND_FILE, path.as_str()),
     };
     combo.set_selected(selected);
-    combo.set_subtitle(subtitle);
+    // Pango markup: a sound file path may hold `&` or `<`.
+    combo.set_subtitle(&glib::markup_escape_text(subtitle));
 }
 
 fn choose_sound_file(
@@ -349,7 +354,7 @@ fn choose_sound_file(
         match result.ok().and_then(|file| file.path()) {
             Some(path) => {
                 let path = path.to_string_lossy().to_string();
-                combo.set_subtitle(&path);
+                combo.set_subtitle(&glib::markup_escape_text(&path));
                 update_light(&status, &swatch, state, |light| light.sound = Some(path));
                 claude_code::preview_sound(state);
             }

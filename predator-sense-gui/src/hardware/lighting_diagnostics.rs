@@ -225,10 +225,21 @@ pub fn format_node(node: &HidrawNode, out: &mut String) {
         "  HID_ID={}",
         node.hid_id.as_deref().unwrap_or("(unreadable)")
     );
+    // This report is meant to be pasted into a public issue. A Bluetooth device's name is
+    // often the owner's own ("Alice's headphones"), and it never matters for lighting, so
+    // it is left out for bus 0005.
+    let bluetooth = node
+        .hid_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("0005:"));
     let _ = writeln!(
         out,
         "  HID_NAME={}",
-        node.hid_name.as_deref().unwrap_or("(unreadable)")
+        if bluetooth {
+            "(Bluetooth device, name not shown)"
+        } else {
+            node.hid_name.as_deref().unwrap_or("(unreadable)")
+        }
     );
     let Some(descriptor) = node.descriptor.as_deref() else {
         let _ = writeln!(out, "  report_descriptor: (unreadable)");
@@ -528,6 +539,32 @@ mod tests {
         assert!(!out.contains("EC lighting controller"));
         assert!(out.contains("EC status (mode key)"));
         assert!(!out.contains("descriptor hex"));
+    }
+
+    /// The report goes into public issues: a Bluetooth device's name, often its owner's,
+    /// is left out; other buses keep theirs.
+    #[test]
+    fn a_bluetooth_device_name_is_not_shown() {
+        let headphones = HidrawNode {
+            name: "hidraw5".into(),
+            hid_id: Some("0005:0000004C:00000314".into()),
+            hid_name: Some("Alice's Headphones".into()),
+            descriptor: None,
+        };
+        let mut out = String::new();
+        format_node(&headphones, &mut out);
+        assert!(!out.contains("Alice"), "{out}");
+        assert!(out.contains("HID_ID=0005:0000004C:00000314"));
+        assert!(out.contains("(Bluetooth device, name not shown)"));
+
+        let usb = HidrawNode {
+            hid_id: Some("0003:000025A7:0000FA61".into()),
+            hid_name: Some("Compx 2.4G Receiver".into()),
+            ..headphones
+        };
+        let mut out = String::new();
+        format_node(&usb, &mut out);
+        assert!(out.contains("HID_NAME=Compx 2.4G Receiver"));
     }
 
     #[test]
