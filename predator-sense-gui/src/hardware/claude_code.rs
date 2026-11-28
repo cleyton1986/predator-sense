@@ -530,7 +530,9 @@ fn remove_our_hooks(root: &mut Value) {
     events.retain(|_, groups| groups.as_array().is_none_or(|groups| !groups.is_empty()));
     if events.is_empty() {
         if let Some(root) = root.as_object_mut() {
-            root.remove("hooks");
+            // `shift_remove`, not `remove`: with `preserve_order` a plain
+            // remove swaps the last key into this slot and reorders the file.
+            root.shift_remove("hooks");
         }
     }
 }
@@ -937,6 +939,83 @@ mod tests {
         fs::write(&binary, "").unwrap();
         assert!(!hook_binary_is_trusted(&binary));
         assert!(!hook_binary_is_trusted(&dir.join("missing")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Installs and then removes the hooks through the real file path.
+    fn install_then_remove(path: &Path) {
+        let mut root = read_claude_settings(path).unwrap().unwrap();
+        add_our_hooks(&mut root, "/opt/predator-sense/predator-sense").unwrap();
+        write_claude_settings(path, &root).unwrap();
+        let mut root = read_claude_settings(path).unwrap().unwrap();
+        assert!(has_our_hooks(&root));
+        remove_our_hooks(&mut root);
+        write_claude_settings(path, &root).unwrap();
+    }
+
+    #[test]
+    fn turning_the_hooks_on_and_off_gives_back_the_same_bytes_in_the_same_order() {
+        // Keys out of alphabetical order at every level, "hooks" in the middle
+        // and one of this app's events ("Stop") already used by the user.
+        let original = r#"{
+  "permissions": {
+    "deny": [],
+    "allow": [
+      "Bash(ls:*)"
+    ]
+  },
+  "model": "opus",
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "notify-send done"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "ZED": "1",
+    "ALPHA": "2"
+  },
+  "alwaysThinkingEnabled": true
+}
+"#;
+        for (name, text) in [
+            ("order", original.to_string()),
+            ("order-no-hooks", {
+                let mut root: Value = serde_json::from_str(original).unwrap();
+                root.as_object_mut().unwrap().shift_remove("hooks");
+                let mut text = serde_json::to_string_pretty(&root).unwrap();
+                text.push('\n');
+                assert!(text.find("\"model\"") < text.find("\"env\""));
+                text
+            }),
+        ] {
+            let dir = scratch(name);
+            let path = dir.join("settings.json");
+            fs::write(&path, &text).unwrap();
+            install_then_remove(&path);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{name}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn another_indentation_keeps_the_key_order_but_comes_back_in_two_spaces() {
+        let dir = scratch("indent");
+        let path = dir.join("settings.json");
+        let original = "{\n    \"model\": \"opus\",\n    \"env\": {\"B\": \"1\", \"A\": \"2\"}\n}\n";
+        fs::write(&path, original).unwrap();
+        install_then_remove(&path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\n  \"model\": \"opus\",\n  \"env\": {\n    \"B\": \"1\",\n    \"A\": \"2\"\n  }\n}\n"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
