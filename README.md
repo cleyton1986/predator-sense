@@ -123,7 +123,7 @@ Inspired by and based on the [acer-predator-turbo-and-rgb-keyboard-linux-module]
 | **GPU Dashboard** | NVIDIA metrics: temperature, utilization, VRAM, clocks, power draw, PCIe info with live graphs, plus a **power limit (TGP) slider** |
 | **Graphs** | Detailed CPU and GPU history charts with min/max tracking |
 | **AI Assistant** 🧪 | Local, opt-in AI assistant powered by [Ollama](https://ollama.com) — reads live hardware state and suggests or applies changes through a fixed, already-validated set of actions (thermal profile, fan mode, CoolBoost, RGB, GPU power limit, battery). Chat, model manager (download/select), live resource/VRAM monitor and a persistent action log. Auto-apply or always-confirm, your choice. Requires Ollama installed separately — see [AI Assistant](#ai-assistant-beta) below |
-| **Claude Code lighting** | The keyboard (and optionally the cover logo) shows what a [Claude Code](https://docs.claude.com/en/docs/claude-code) session is doing (working, waiting for your answer, done, or hit a usage limit) with an effect, color, speed and optional sound per state. ENEK5130 hardware; see [Claude Code lighting](#claude-code-lighting) |
+| **Claude Code lighting** | The keyboard (and optionally the cover logo) shows what a [Claude Code](https://docs.claude.com/en/docs/claude-code) session is doing (working, waiting for your answer, done, or hit a usage limit) with an effect, color, speed and optional sound per state. ENEK5130 controller or four-zone WMI keyboard; see [Claude Code lighting](#claude-code-lighting) |
 | **Auto capability detection** | Detects what each model supports and adapts the UI — unsupported features are shown as "not available on this model" instead of erroring. Supported features are listed in Settings |
 | **Temperature alerts** | Desktop notification when CPU/GPU exceed 90°C (works in the tray) |
 | **Auto power profile** | Switches profile automatically on AC/battery change — target profile for each state is configurable in Settings (default: Performance on AC, Balanced on battery) |
@@ -519,7 +519,7 @@ The assistant reads live hardware state (temperature, fan, thermal profile, batt
 
 ### Claude Code lighting
 
-Turns the keyboard into a status light for [Claude Code](https://docs.claude.com/en/docs/claude-code) sessions. Needs the ENEK5130 I2C-HID controller (the hidraw udev rule the installer already ships is all it uses: no root, no helper).
+Turns the keyboard into a status light for [Claude Code](https://docs.claude.com/en/docs/claude-code) sessions. Needs the ENEK5130 I2C-HID controller (the hidraw udev rule the installer already ships is all it uses: no root, no helper) or, without it, the four-zone WMI keyboard of the older models (`/dev/acer-gkbbl-0`, which the kernel module already leaves writable). The Claude Code tab says which one it will use. With the WMI keyboard there is no cover logo, an effect the chassis does not run (Twinkling on the PH315-54) shows as its color, and the session end puts back the keyboard lighting last applied for the current mode.
 
 1. Go to **Tools → Claude Code** and turn on **Enable Claude Code hooks**
 2. Pick the devices that should follow the session (keyboard, and the cover logo where detected)

@@ -10,9 +10,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::config;
-use crate::hardware::claude_code::{self, State, StateLight};
+use crate::hardware::claude_code::{self, KeyboardBackend, State, StateLight};
 use crate::hardware::hid_rgb;
-use crate::hardware::rgb::RgbMode;
+use crate::hardware::rgb::{self, RgbMode};
 use crate::i18n::{t, tf};
 
 /// How long "Test" shows a state before the real one comes back.
@@ -38,6 +38,7 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
     status.set_wrap(true);
 
     let cfg = config::load_app_config();
+    let backend = claude_code::keyboard_backend();
 
     // === Hooks ===
     let group = adw::PreferencesGroup::new();
@@ -46,7 +47,10 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
 
     let enable_row = adw::SwitchRow::new();
     enable_row.set_title(t("claude_code_enable"));
-    enable_row.set_subtitle(t("claude_code_enable_desc"));
+    enable_row.set_subtitle(&tf(
+        "claude_code_enable_desc",
+        &[&claude_code::claude_settings_path().to_string_lossy()],
+    ));
     enable_row.set_active(claude_code::hooks_installed());
     {
         let status = status.clone();
@@ -80,8 +84,8 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
         }
     }
 
-    if !hid_rgb::is_available() {
-        let note = gtk::Label::new(Some(t("claude_code_no_controller")));
+    {
+        let note = gtk::Label::new(Some(t(backend_key(backend))));
         note.add_css_class("cover-logo-hint");
         note.set_wrap(true);
         note.set_halign(gtk::Align::Start);
@@ -122,7 +126,7 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
     let states = adw::PreferencesGroup::new();
     states.set_title(t("claude_code_states"));
     states.set_description(Some(t("claude_code_states_desc")));
-    let modes = available_modes();
+    let modes = available_modes(backend);
     for state in State::ALL {
         states.add(&state_row(
             window,
@@ -139,9 +143,25 @@ pub fn build(window: &gtk::ApplicationWindow) -> gtk::ScrolledWindow {
     scroll
 }
 
-/// Effects the keyboard can actually run. The cover logo shows the
-/// animated ones it lacks as a solid color.
-fn available_modes() -> Vec<(RgbMode, &'static str)> {
+/// Which keyboard the states are shown on, or that there is none.
+fn backend_key(backend: Option<KeyboardBackend>) -> &'static str {
+    match backend {
+        Some(KeyboardBackend::Ene) => "claude_code_backend_ene",
+        Some(KeyboardBackend::Wmi) => "claude_code_backend_wmi",
+        None => "claude_code_no_keyboard",
+    }
+}
+
+/// Effects the keyboard can actually run: the ENE controller's native ones,
+/// or what the four-zone WMI keyboard runs on this chassis (Twinkling stays
+/// dark on some). The cover logo shows the animated ones it lacks as a solid
+/// color.
+fn available_modes(backend: Option<KeyboardBackend>) -> Vec<(RgbMode, &'static str)> {
+    let runs = |mode: RgbMode| match backend {
+        Some(KeyboardBackend::Wmi) => rgb::wmi_effect_runs(mode),
+        // The ENE list stays the six effects it always offered.
+        _ => (mode as u8) <= RgbMode::Zoom as u8 && hid_rgb::keyboard_supports_effect(mode),
+    };
     [
         (RgbMode::Static, "static_mode"),
         (RgbMode::Breath, "breath"),
@@ -149,9 +169,11 @@ fn available_modes() -> Vec<(RgbMode, &'static str)> {
         (RgbMode::Wave, "wave"),
         (RgbMode::Shifting, "shift"),
         (RgbMode::Zoom, "zoom"),
+        (RgbMode::Meteor, "meteor"),
+        (RgbMode::Twinkling, "twinkling"),
     ]
     .into_iter()
-    .filter(|(mode, _)| *mode == RgbMode::Static || hid_rgb::keyboard_supports_effect(*mode))
+    .filter(|(mode, _)| *mode == RgbMode::Static || runs(*mode))
     .map(|(mode, key)| (mode, t(key)))
     .collect()
 }
