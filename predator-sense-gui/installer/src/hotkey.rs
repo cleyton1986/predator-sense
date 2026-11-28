@@ -4,6 +4,7 @@ use crate::i18n::Language;
 use crate::AppResult;
 use predator_sense_protocol::battery;
 use predator_sense_protocol::helper::Action as HelperAction;
+use predator_sense_protocol::sunrex;
 use predator_sense_protocol::temp_limit;
 use predator_sense_protocol::thermal_profile;
 use serde::{Deserialize, Deserializer};
@@ -95,6 +96,27 @@ struct Config {
     predator_key_action: String,
     #[serde(default)]
     predator_key_command: String,
+    /// The GUI's record of what the 2024+ Sunrex keyboard shows
+    /// (`magic_rgb_keyboard`). Replayed here only on the PT14-51 family,
+    /// whose keyboard forgets it at power-off (issue #76).
+    #[serde(default)]
+    magic_rgb_keyboard: Option<SavedMagicKeyboard>,
+}
+
+/// The fields of the GUI's `MagicRgbKeyboardState` the replay needs. The
+/// effect stays a string: only `Static` and `Off` are replayed.
+#[derive(Debug, Default, Deserialize)]
+struct SavedMagicKeyboard {
+    #[serde(default)]
+    effect: String,
+    #[serde(default)]
+    brightness: u8,
+    #[serde(default)]
+    red: u8,
+    #[serde(default)]
+    green: u8,
+    #[serde(default)]
+    blue: u8,
 }
 
 fn default_predator_key_action() -> String {
@@ -114,6 +136,7 @@ impl Default for Config {
             mode_cycle_battery: Vec::new(),
             predator_key_action: default_predator_key_action(),
             predator_key_command: String::new(),
+            magic_rgb_keyboard: None,
         }
     }
 }
@@ -322,6 +345,7 @@ pub(crate) fn run() -> AppResult {
     reapply_temp_limit(&mut logger);
 
     restore_lighting_with_retries(&config_path, &mut logger);
+    reapply_sunrex_keyboard(&config_path, &mut logger);
 
     // Not an error on its own: the mode key below is an independent report
     // source on an entirely different device, and a model whose keyboard is
@@ -488,6 +512,7 @@ pub(crate) fn run() -> AppResult {
             // event anywhere. A no-op when the hardware still holds it.
             reapply_temp_limit(&mut logger);
             restore_lighting_with_retries(&config_path, &mut logger);
+            reapply_sunrex_keyboard(&config_path, &mut logger);
         }
         last_suspend_offset = current_suspend_offset;
 
@@ -667,8 +692,12 @@ impl Default for ModeKey {
 /// On the PT14-51 the key reports on the Sunrex keyboard's interface 1.2
 /// instead (issue #76). Gated by model like [`PREDATOR_KEY_MODELS`]: the same
 /// keyboard may ship on other chassis where `04 81 FF` means something else.
+///
+/// The product is the whole `766A`-`766E` range, one id per keyboard layout
+/// SKU of the same keyboard: `766D` was measured, and a `766A` unit needed
+/// `mode_key.json` with the same report before this (issue #76).
 const MODE_KEY_MODELS: &[(&str, &str, &str, [u8; 3])] =
-    &[("PT14-51", "05AF", "766D", [0x04, 0x81, 0xFF])];
+    &[("PT14-51", "05AF", "766A-766E", [0x04, 0x81, 0xFF])];
 
 impl ModeKey {
     const CONFIG: &'static str = ".config/predator-sense/mode_key.json";
@@ -726,7 +755,8 @@ impl ModeKey {
     ///
     /// `HID_ID` is `BUS:VENDOR:PRODUCT` with the ids zero-padded to 8 hex
     /// digits; the comparison ignores case and any leading zeroes so a
-    /// hand-written override may say `1025` or `00001025`.
+    /// hand-written override may say `1025` or `00001025`. The product may
+    /// also be an inclusive range, `766A-766E`.
     fn matches(&self, hid_id: &str) -> bool {
         let mut parts = hid_id.split(':');
         let (Some(_bus), Some(vendor), Some(product)) = (parts.next(), parts.next(), parts.next())
@@ -737,7 +767,17 @@ impl ModeKey {
             a.trim_start_matches('0')
                 .eq_ignore_ascii_case(b.trim_start_matches('0'))
         }
-        same(vendor, &self.vendor) && same(product, &self.product)
+        fn hex(s: &str) -> Option<u32> {
+            u32::from_str_radix(s.trim(), 16).ok()
+        }
+        let product_matches = match self.product.split_once('-') {
+            Some((first, last)) => match (hex(first), hex(last), hex(product)) {
+                (Some(first), Some(last), Some(product)) => (first..=last).contains(&product),
+                _ => false,
+            },
+            None => same(product, &self.product),
+        };
+        same(vendor, &self.vendor) && product_matches
     }
 
     /// Whether a report just read from the device is a mode-key press.
@@ -1971,6 +2011,100 @@ fn restore_lighting_with_retries(config_path: &Path, logger: &mut Logger) -> boo
     false
 }
 
+/// The per-key frame that puts back what the GUI's record says the PT14-51
+/// keyboard shows, or `None` when there is nothing this can replay: no
+/// record, or an animated effect (only a solid colour and off are known to
+/// work through this frame). Off and brightness 0 are the dark frame, as the
+/// GUI sends them (`lighting_model::magic_keyboard_command`).
+fn sunrex_frame_to_replay(config: &Config) -> Option<sunrex::DirectFrame> {
+    let saved = config.magic_rgb_keyboard.as_ref()?;
+    match saved.effect.as_str() {
+        "Off" => Some(sunrex::direct_frame((0, 0, 0), 0)),
+        "Static" if saved.brightness == 0 => Some(sunrex::direct_frame((0, 0, 0), 0)),
+        "Static" => Some(sunrex::direct_frame(
+            (saved.red, saved.green, saved.blue),
+            saved.brightness,
+        )),
+        _ => None,
+    }
+}
+
+/// The vendor-collection hidraw node (usage page `0xFF02`) of a `05AF:766A`-`766E`
+/// keyboard, the one node of its four that takes the frame. `None` on every
+/// other machine.
+fn find_sunrex_direct_keyboard() -> Option<PathBuf> {
+    let mut nodes: Vec<_> = fs::read_dir("/sys/class/hidraw")
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let device = entry.path().join("device");
+            let direct = fs::read_to_string(device.join("uevent"))
+                .ok()
+                .and_then(|uevent| sunrex::parse_hid_id(&uevent))
+                .is_some_and(|(vendor, product)| sunrex::is_direct_keyboard(vendor, product));
+            direct
+                && fs::read(device.join("report_descriptor"))
+                    .ok()
+                    .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor))
+                    == Some(sunrex::VENDOR_USAGE_PAGE)
+        })
+        .map(|entry| PathBuf::from("/dev").join(entry.file_name()))
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+fn send_sunrex_frame(node: &Path, frame: &sunrex::DirectFrame) -> AppResult {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+        .map_err(|error| format!("não foi possível abrir {}: {error}", node.display()))?;
+    let mut writer = &file;
+    sunrex::send(
+        frame,
+        |report| {
+            writer
+                .write_all(report)
+                .map_err(|error| format!("escrita em {} falhou: {error}", node.display()))
+        },
+        |report| set_feature(&file, report),
+        std::thread::sleep,
+    )
+}
+
+/// Puts back the PT14-51 keyboard's colour at login and on resume, from the
+/// GUI's record: that keyboard does not keep it across a power-off (issue
+/// #76). Nothing happens on any other machine, or without a record this can
+/// replay. A failed write is retried like the ENE restore.
+fn reapply_sunrex_keyboard(config_path: &Path, logger: &mut Logger) {
+    let Some(frame) = sunrex_frame_to_replay(&load_config(config_path)) else {
+        return;
+    };
+    let Some(node) = find_sunrex_direct_keyboard() else {
+        logger.debug("Teclado Sunrex 766A-766E não encontrado; nada a restaurar");
+        return;
+    };
+    let mut last_error = None;
+    for delay in timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_secs(delay));
+        }
+        match send_sunrex_frame(&node, &frame) {
+            Ok(()) => {
+                logger.info(format!("Cor do teclado restaurada via {}", node.display()));
+                return;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    logger.error(format!(
+        "Restauração da cor do teclado falhou após {} tentativas: {}",
+        timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS.len(),
+        last_error.unwrap_or_else(|| "erro desconhecido".into())
+    ));
+}
+
 fn suspend_offset() -> f64 {
     clock_seconds(libc::CLOCK_BOOTTIME)
         .zip(clock_seconds(libc::CLOCK_MONOTONIC))
@@ -2013,6 +2147,20 @@ mod tests {
         assert!(!overridden.matches("0018:00001025:0000174B"));
         assert!(!key.matches("0018:00000CF2:00005130"), "the RGB controller");
         assert!(!key.matches("garbage"));
+
+        // A range, padded or not, as mode_key.json may also say it.
+        let range = ModeKey {
+            vendor: "05AF".to_string(),
+            product: "0000766A-0000766C".to_string(),
+            report: vec![0x04, 0x81, 0xFF],
+        };
+        assert!(range.matches("0003:000005AF:0000766B"));
+        assert!(!range.matches("0003:000005AF:0000766D"));
+        let broken = ModeKey {
+            product: "766A-zz".to_string(),
+            ..range
+        };
+        assert!(!broken.matches("0003:000005AF:0000766A"), "a broken range matches nothing");
     }
 
     #[test]
@@ -2061,9 +2209,16 @@ mod tests {
     fn mode_key_default_follows_chassis() {
         let pt14 = ModeKey::for_product("Predator PT14-51\n");
         assert_eq!(pt14.vendor, "05AF");
-        assert_eq!(pt14.product, "766D");
+        assert_eq!(pt14.product, "766A-766E");
         assert_eq!(pt14.report, [0x04, 0x81, 0xFF]);
-        assert!(pt14.matches("0003:000005AF:0000766D"));
+        // Every layout SKU of the keyboard: 766D measured, 766A reported.
+        for product in ["766A", "766B", "766C", "766D", "766E", "766a"] {
+            assert!(pt14.matches(&format!("0003:000005AF:0000{product}")), "{product}");
+        }
+        assert!(!pt14.matches("0003:000005AF:00007669"));
+        assert!(!pt14.matches("0003:000005AF:0000766F"));
+        assert!(!pt14.matches("0003:000005AF:0000666A"), "another Sunrex family");
+        assert!(!pt14.matches("0003:00000D62:0000766A"), "another vendor");
         assert!(pt14.is_press(&[0x04, 0x81, 0xFF]));
         assert!(!pt14.is_press(&[0x04, 0x00, 0x00]));
 
@@ -2469,6 +2624,39 @@ mod tests {
         let saved = config.cover_logo.unwrap();
         assert_eq!(saved.config.mode, SavedRgbMode::Breath);
         assert_eq!(saved.config.brightness, 70);
+    }
+
+    fn config_with_keyboard(json: &str) -> Config {
+        serde_json::from_str(&format!(r#"{{"magic_rgb_keyboard": {json}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn the_pt14_keyboard_replays_a_solid_colour_and_off_from_the_gui_record() {
+        // As the GUI writes `MagicRgbKeyboardState`.
+        let blue = config_with_keyboard(
+            r#"{"effect":"Static","brightness":100,"speed":5,"reverse":false,"red":0,"green":0,"blue":255}"#,
+        );
+        assert_eq!(
+            sunrex_frame_to_replay(&blue),
+            Some(sunrex::direct_frame((0, 0, 255), 100))
+        );
+        let dark = Some(sunrex::direct_frame((0, 0, 0), 0));
+        let off = config_with_keyboard(
+            r#"{"effect":"Off","brightness":0,"speed":0,"reverse":false,"red":0,"green":0,"blue":0}"#,
+        );
+        assert_eq!(sunrex_frame_to_replay(&off), dark);
+        let static_at_zero = config_with_keyboard(
+            r#"{"effect":"Static","brightness":0,"speed":0,"reverse":false,"red":9,"green":9,"blue":9}"#,
+        );
+        assert_eq!(sunrex_frame_to_replay(&static_at_zero), dark);
+        // An animated effect, or no record, is left alone.
+        let wave = config_with_keyboard(
+            r#"{"effect":"Wave","brightness":80,"speed":5,"reverse":true,"red":0,"green":200,"blue":230}"#,
+        );
+        assert_eq!(sunrex_frame_to_replay(&wave), None);
+        assert_eq!(sunrex_frame_to_replay(&Config::default()), None);
+        let null: Config = serde_json::from_str(r#"{"magic_rgb_keyboard": null}"#).unwrap();
+        assert_eq!(sunrex_frame_to_replay(&null), None);
     }
 
     #[test]

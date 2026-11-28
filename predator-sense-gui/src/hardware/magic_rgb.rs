@@ -21,13 +21,13 @@
 //! favor of `KeyboardEffect::Off` (wire code 0x40), which runs through the
 //! same four-report pipeline as every other effect and was fully traced.
 //!
-//! The per-key frame (`MAG_Direct` and the LED frame after it, issues #44 and
-//! #76), which the old 2024 models' page offered as an experiment, never
-//! confirmed on real hardware, went with that page when every model moved to
-//! the Lighting page. Its bytes, decoded from `SunrexUSBKeyboard.dll`, are in
-//! this file's history. What that family's effects need from the same
+//! The `05AF:766A`-`766E` family (PT14-51, issues #44 and #76) does not show
+//! a solid colour through the effect sequence. It takes the driver's per-key
+//! LED frame instead (`predator_sense_protocol::sunrex`), confirmed on real
+//! `766D` and `766A` keyboards: `set_keyboard_effect` sends that frame for
+//! Static and Off there. What that family's other effects take from the same
 //! decompile (the init report, the doubled sequence, the brightness range)
-//! stays below.
+//! stays below; whether they light that keyboard is not confirmed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::i18n::{t, tf};
+use predator_sense_protocol::sunrex;
 
 /// Every USB HWID this backend has ever shipped for the keyboard, across
 /// 2024-2026 hardware ("Sunrex Keyboard" through "Sunrex Keyboard 2026" in
@@ -70,7 +71,7 @@ const KEYBOARD_VENDOR: u16 = 0x05AF;
 /// zone-based, matching what issues #4/#12/#33 already found empirically).
 /// Nothing about this PID range specifically, but it corroborates gating it
 /// narrowly instead of trusting the whole Sunrex product range.
-const DIRECT_KEYBOARD_PRODUCTS: std::ops::Range<u16> = 0x766A..0x766F;
+const DIRECT_KEYBOARD_PRODUCTS: std::ops::RangeInclusive<u16> = sunrex::DIRECT_PRODUCTS;
 
 /// Every USB HWID shipped for the cover logo, same source (`RGBDevice.ini`
 /// "Darfon device" through "Darfon device 2026"), all mapped to
@@ -201,40 +202,7 @@ fn is_known(kind: DeviceKind, vendor: u16, product: u16) -> bool {
     }
 }
 
-/// Usage page of the first top-level item in a HID report descriptor, or
-/// `None` if it cannot be read or parsed. The Windows driver opens only the
-/// vendor collection with usage page `0xFF02` (`RGBDevice.ini`), so this is
-/// how the same node is picked out of the several interfaces one USB
-/// keyboard exposes.
-fn descriptor_usage_page(descriptor: &[u8]) -> Option<u16> {
-    let mut i = 0;
-    while i < descriptor.len() {
-        let prefix = descriptor[i];
-        // Long items (0xFE) are not used by lighting collections; give up.
-        if prefix == 0xFE {
-            return None;
-        }
-        let size = match prefix & 0x03 {
-            3 => 4,
-            n => n as usize,
-        };
-        let item_type = (prefix >> 2) & 0x03;
-        let tag = prefix >> 4;
-        // Global item, tag 0 = Usage Page.
-        if item_type == 1 && tag == 0 {
-            let data = descriptor.get(i + 1..i + 1 + size)?;
-            return Some(match data {
-                [a] => u16::from(*a),
-                [a, b, ..] => u16::from_le_bytes([*a, *b]),
-                [] => return None,
-            });
-        }
-        i += 1 + size;
-    }
-    None
-}
-
-const VENDOR_USAGE_PAGE: u16 = 0xFF02;
+const VENDOR_USAGE_PAGE: u16 = sunrex::VENDOR_USAGE_PAGE;
 
 fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
     let entries = fs::read_dir("/sys/class/hidraw").ok()?;
@@ -257,7 +225,7 @@ fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
         if kind == DeviceKind::Keyboard {
             let usage_page = fs::read(entry.path().join("device/report_descriptor"))
                 .ok()
-                .and_then(|descriptor| descriptor_usage_page(&descriptor));
+                .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor));
             if usage_page == Some(VENDOR_USAGE_PAGE) {
                 return Some((path, product));
             }
@@ -287,27 +255,19 @@ fn find_hidraw_direct_keyboard() -> Option<PathBuf> {
         .map(|(path, _)| path)
 }
 
-/// Brightness range of every mode in the driver's tables: 0..=0x32, default
-/// 0x1E. Sending 0 is a black frame that every write still reports as
-/// successful.
-const BRIGHTNESS_MAX: u8 = 0x32;
-
 /// Scales the 0-100% the UI uses to the driver's 0..=0x32 range.
 fn brightness_byte(brightness_pct: u8) -> u8 {
-    ((u16::from(brightness_pct.min(100)) * u16::from(BRIGHTNESS_MAX)) / 100) as u8
+    sunrex::brightness_byte(brightness_pct)
 }
 
 /// The 65-byte output report the driver writes once when it opens the
 /// controller, before any other command (`00 41 01` then zeros), followed by
-/// a 2 ms pause. `magic_rgb.rs` never sent it before.
-fn init_report() -> [u8; 65] {
-    let mut report = [0u8; 65];
-    report[1] = 0x41;
-    report[2] = 0x01;
-    report
+/// a 2 ms pause.
+fn init_report() -> [u8; sunrex::OUTPUT_REPORT_LEN] {
+    sunrex::init_report()
 }
 
-const WRITE_GAP: Duration = Duration::from_millis(2);
+const WRITE_GAP: Duration = sunrex::WRITE_GAP;
 
 fn write_output_report(file: &mut File, path: &Path, packet: &[u8]) -> Result<(), String> {
     file.write_all(packet).map_err(|error| {
@@ -423,6 +383,50 @@ fn keyboard_reports(
     [HEADER_REPORTS[0], HEADER_REPORTS[1], r3, r4]
 }
 
+/// The per-key frame that shows `effect` on the `766A`-`766E` family, or
+/// `None` for an effect that frame cannot show (every animated one, which
+/// keeps the effect sequence).
+///
+/// That family ignores the effect sequence for a solid colour: v0.4.0 sent
+/// `08 02 41` there and nothing changed, while the per-key frame lit the
+/// whole keyboard (issue #76). Off is the same frame, black at brightness 0.
+fn direct_frame_for(
+    effect: KeyboardEffect,
+    brightness_pct: u8,
+    color: (u8, u8, u8),
+) -> Option<sunrex::DirectFrame> {
+    match effect {
+        KeyboardEffect::Static => Some(sunrex::direct_frame(color, brightness_pct)),
+        KeyboardEffect::Off => Some(sunrex::direct_frame((0, 0, 0), 0)),
+        _ => None,
+    }
+}
+
+/// Sends a per-key frame on the keyboard's vendor node, in the driver's order
+/// and with its pauses (`sunrex::send`).
+fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> Result<(), String> {
+    let mut writer = file.try_clone().map_err(|e| e.to_string())?;
+    sunrex::send(
+        frame,
+        |report| write_output_report(&mut writer, path, report),
+        |report| crate::hardware::hid_rgb::set_feature(file, report),
+        std::thread::sleep,
+    )
+    .map_err(|error| {
+        crate::hardware::applog::error(&format!(
+            "Per-key HID lighting frame failed on {}: {}",
+            path.display(),
+            error
+        ));
+        error
+    })?;
+    crate::hardware::applog::info(&format!(
+        "Per-key HID lighting frame applied via {}",
+        path.display()
+    ));
+    Ok(())
+}
+
 /// Apply a keyboard lighting effect. One call fully replaces whatever effect
 /// was active before - the controller keeps looping it on its own until the
 /// next write, same as the ENEK5130 path in `hid_rgb.rs`.
@@ -437,6 +441,11 @@ pub fn set_keyboard_effect(
 ) -> Result<(), String> {
     let (file, path) = open(DeviceKind::Keyboard)?;
     let per_key_family = find_hidraw_direct_keyboard().is_some();
+    if per_key_family {
+        if let Some(frame) = direct_frame_for(effect, brightness_pct, (red, green, blue)) {
+            return send_direct_frame(&file, &path, &frame);
+        }
+    }
     // On the 766A-766E family the driver sends the init output report first,
     // sends the whole effect sequence twice 15 ms apart and keeps brightness
     // in 0..=0x32 (issue #76). Other keyboards keep the single sequence that
@@ -570,17 +579,17 @@ mod tests {
     fn descriptor_usage_page_reads_the_first_global_item() {
         // 06 02 FF = Usage Page (0xFF02), 09 01 = Usage, A1 01 = Collection.
         assert_eq!(
-            descriptor_usage_page(&[0x06, 0x02, 0xFF, 0x09, 0x01, 0xA1, 0x01]),
+            sunrex::descriptor_usage_page(&[0x06, 0x02, 0xFF, 0x09, 0x01, 0xA1, 0x01]),
             Some(0xFF02)
         );
         // 05 01 = Usage Page (Generic Desktop), one data byte.
         assert_eq!(
-            descriptor_usage_page(&[0x05, 0x01, 0x09, 0x06]),
+            sunrex::descriptor_usage_page(&[0x05, 0x01, 0x09, 0x06]),
             Some(0x0001)
         );
-        assert_eq!(descriptor_usage_page(&[]), None);
+        assert_eq!(sunrex::descriptor_usage_page(&[]), None);
         // A long item is not parsed.
-        assert_eq!(descriptor_usage_page(&[0xFE, 0x01, 0x02]), None);
+        assert_eq!(sunrex::descriptor_usage_page(&[0xFE, 0x01, 0x02]), None);
     }
 
     #[test]
@@ -593,6 +602,22 @@ mod tests {
         // physical layout to one of these would light up the wrong keys.
         for base in [0x666Au16, 0x667A, 0x668A, 0x866A, 0x867A, 0x868A] {
             assert!(!DIRECT_KEYBOARD_PRODUCTS.contains(&base));
+        }
+    }
+
+    #[test]
+    fn the_766_family_shows_static_and_off_through_the_per_key_frame() {
+        // Static: the colour on every key, at the page's brightness.
+        let frame = direct_frame_for(KeyboardEffect::Static, 100, (0, 0, 255)).unwrap();
+        assert_eq!(frame, sunrex::direct_frame((0, 0, 255), 100));
+        assert_eq!(&frame.leds[0][1..5], &[0x00, 0x00, 0x00, 0xFF]);
+        assert_eq!(frame.terminator, [0x00, 0x08, 0x02, 0x33, 0x05, 0x32, 0x08, 0x01, !(0x4Bu8 + 0x32)]);
+        // Off: the same frame, black and at brightness 0.
+        let off = direct_frame_for(KeyboardEffect::Off, 80, (255, 255, 255)).unwrap();
+        assert_eq!(off, sunrex::direct_frame((0, 0, 0), 0));
+        // Animated effects keep the effect sequence.
+        for effect in [KeyboardEffect::Breathing, KeyboardEffect::Wave, KeyboardEffect::Rainbow] {
+            assert_eq!(direct_frame_for(effect, 100, (255, 0, 0)), None);
         }
     }
 
