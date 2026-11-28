@@ -331,16 +331,23 @@ fn play_sound(state: State, sound: &Option<String>) {
     }
     // Not waited on: the hook has to return to Claude Code right away.
     for player in ["pw-play", "paplay"] {
-        let spawned = Command::new(player)
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if spawned.is_ok() {
+        if sound_command(player, path).spawn().is_ok() {
             return;
         }
     }
+}
+
+/// `player` set up to play `path`. The `--` keeps a file whose name starts
+/// with `-` from being read as one of the player's options.
+fn sound_command(player: &str, path: &str) -> Command {
+    let mut command = Command::new(player);
+    command
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 /// Which devices should show `state` right now.
@@ -814,6 +821,15 @@ mod tests {
     fn a_non_object_settings_file_is_refused_not_overwritten() {
         let mut root = json!([1, 2, 3]);
         assert!(add_our_hooks(&mut root, "/x").is_err());
+    }
+
+    #[test]
+    fn a_sound_path_that_looks_like_an_option_is_still_a_path() {
+        for player in ["pw-play", "paplay"] {
+            let command = sound_command(player, "-v.oga");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, ["--", "-v.oga"]);
+        }
     }
 
     #[test]
