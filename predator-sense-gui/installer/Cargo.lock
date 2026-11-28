@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "predator-sense-installer"
-version = "0.4.2-preview"
+version = "0.4.3-preview"
 dependencies = [
  "ksni",
  "libc",
