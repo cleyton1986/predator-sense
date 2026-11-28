@@ -27,6 +27,18 @@ pub fn set_fan_mode(mode: FanMode) -> Result<(), String> {
     set_fan_mode_inner(mode)
 }
 
+/// Whether `set_fan_mode` refuses both EC presets on this machine: a model
+/// whose EC is known to disagree with the PH315-54 bytes, with no predator_v4
+/// PWM path to fall back on. Mirrors the `KnownIncompatible` arm below, so
+/// the Fan Control page can say so instead of letting a chosen Max sit
+/// unapplied with only a log line to explain it.
+pub fn presets_refused(
+    status: crate::hardware::capabilities::FanPresetStatus,
+    pwm: bool,
+) -> bool {
+    status == crate::hardware::capabilities::FanPresetStatus::KnownIncompatible && !pwm
+}
+
 fn set_fan_mode_inner(mode: FanMode) -> Result<(), String> {
     crate::hardware::applog::info(&format!("fan: mode {mode:?}"));
     use crate::hardware::capabilities::FanPresetStatus;
@@ -948,6 +960,20 @@ pub fn write_for(target: CurveAction, pwm_available: bool) -> Option<FanWrite> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_are_refused_only_on_known_incompatible_models_without_pwm() {
+        use crate::hardware::capabilities::FanPresetStatus;
+        // PH317-55 / PH317-56: wrong EC bytes and no WMI fallback.
+        assert!(presets_refused(FanPresetStatus::KnownIncompatible, false));
+        // PH16-71: the presets go through the predator_v4 PWM path instead.
+        assert!(!presets_refused(FanPresetStatus::KnownIncompatible, true));
+        // Every other model still gets the write, verified or not.
+        assert!(!presets_refused(FanPresetStatus::Verified, false));
+        assert!(!presets_refused(FanPresetStatus::Verified, true));
+        assert!(!presets_refused(FanPresetStatus::Unverified, false));
+        assert!(!presets_refused(FanPresetStatus::Unverified, true));
+    }
 
     #[test]
     fn only_a_curve_reads_the_temperature() {

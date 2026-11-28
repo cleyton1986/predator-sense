@@ -470,6 +470,7 @@ fn t_pt(key: &str) -> &str {
         "fan_use_mode" => "Usar este modo",
         "fan_level_auto" => "Auto",
         "fan_no_pwm_note_ec" => "Este modelo não permite definir a velocidade em porcentagem.\nVocê pode usar Automático, Máximo ou uma curva que alterna entre os dois.",
+        "fan_presets_disabled_note" => "As predefinições de ventoinha estão desativadas neste modelo: o controlador dele é diferente daquele para o qual elas foram escritas.\nO firmware continua controlando as ventoinhas.",
         "fan_plan_fixed_desc" => "Uma velocidade só, qualquer que seja a temperatura.",
         "fan_plan_fixed_zero_desc" => "Em 0% o firmware assume: um 0 manual não é desligado neste hardware.",
         "fan_plan_max_desc" => "Velocidade máxima, o tempo todo.",
@@ -1310,6 +1311,7 @@ fn t_en(key: &str) -> &str {
         "fan_use_mode" => "Use this mode",
         "fan_level_auto" => "Auto",
         "fan_no_pwm_note_ec" => "This model cannot set a fan speed in percent.\nUse Automatic, Max, or a curve that switches between the two.",
+        "fan_presets_disabled_note" => "Fan presets are disabled on this model: its controller differs from the one they were written for.\nThe firmware keeps control of the fans.",
         "fan_plan_fixed_desc" => "One speed, whatever the temperature.",
         "fan_plan_fixed_zero_desc" => "At 0% the firmware takes over: a manual 0 is not off on this hardware.",
         "fan_plan_max_desc" => "Full speed, all the time.",
@@ -2150,6 +2152,7 @@ fn t_es(key: &str) -> &str {
         "fan_use_mode" => "Usar este modo",
         "fan_level_auto" => "Auto",
         "fan_no_pwm_note_ec" => "Este modelo no permite fijar la velocidad en porcentaje.\nUsa Automático, Máx o una curva que alterne entre ambos.",
+        "fan_presets_disabled_note" => "Los ajustes predefinidos del ventilador están desactivados en este modelo: su controlador es distinto de aquel para el que se escribieron.\nEl firmware sigue controlando los ventiladores.",
         "fan_plan_fixed_desc" => "Una sola velocidad, sin importar la temperatura.",
         "fan_plan_fixed_zero_desc" => "Al 0% el firmware toma el control: en este hardware, un 0 manual no significa apagado.",
         "fan_plan_max_desc" => "Velocidad máxima todo el tiempo.",
@@ -2989,6 +2992,7 @@ fn t_zh(key: &str) -> &str {
         "fan_use_mode" => "使用此模式",
         "fan_level_auto" => "自动",
         "fan_no_pwm_note_ec" => "此型号无法按百分比设置风扇转速。\n可使用自动、最大，或在两者之间切换的曲线。",
+        "fan_presets_disabled_note" => "此型号已禁用风扇预设：它的控制器与这些预设所针对的控制器不同。\n风扇仍由固件控制。",
         "fan_plan_fixed_desc" => "始终使用同一转速，无论温度如何。",
         "fan_plan_fixed_zero_desc" => "在 0% 时固件会接管：在此硬件上，手动设为 0 并不等于关闭。",
         "fan_plan_max_desc" => "始终全速运转。",
@@ -3828,6 +3832,7 @@ fn t_ja(key: &str) -> &str {
         "fan_use_mode" => "このモードを使う",
         "fan_level_auto" => "自動",
         "fan_no_pwm_note_ec" => "この機種ではファン速度を割合で設定できません。\n自動、最大、またはその二つを切り替えるカーブを使えます。",
+        "fan_presets_disabled_note" => "この機種ではファンのプリセットは無効です。コントローラーが、プリセットの対象機種のものと異なるためです。\nファンは引き続きファームウェアが制御します。",
         "fan_plan_fixed_desc" => "温度に関係なく、一定の速度です。",
         "fan_plan_fixed_zero_desc" => "0%になるとファームウェアが制御を引き継ぎます。このハードウェアでは、手動で0にしてもオフにはなりません。",
         "fan_plan_max_desc" => "常にフルスピードです。",
@@ -4667,6 +4672,7 @@ fn t_ru(key: &str) -> &str {
         "fan_use_mode" => "Включить этот режим",
         "fan_level_auto" => "Авто",
         "fan_no_pwm_note_ec" => "На этой модели нельзя задать скорость вентиляторов в процентах.\nИспользуйте Авто, Максимум или кривую, переключающую между ними.",
+        "fan_presets_disabled_note" => "Предустановки вентиляторов отключены на этой модели: её контроллер отличается от того, для которого они написаны.\nВентиляторами по-прежнему управляет прошивка.",
         "fan_plan_fixed_desc" => "Одна скорость, независимо от температуры.",
         "fan_plan_fixed_zero_desc" => "При 0% управление берёт на себя прошивка: на этом оборудовании ручное значение 0 не означает выключение.",
         "fan_plan_max_desc" => "Максимальная скорость всё время.",
@@ -5506,6 +5512,7 @@ fn t_de(key: &str) -> &str {
         "fan_use_mode" => "Diesen Modus verwenden",
         "fan_level_auto" => "Auto",
         "fan_no_pwm_note_ec" => "Auf diesem Modell lässt sich die Lüfterdrehzahl nicht in Prozent einstellen.\nNutze Automatisch, Max oder eine Kurve, die zwischen beiden wechselt.",
+        "fan_presets_disabled_note" => "Lüftervoreinstellungen sind auf diesem Modell deaktiviert: Sein Controller unterscheidet sich von dem, für den sie geschrieben wurden.\nDie Firmware steuert die Lüfter weiterhin.",
         "fan_plan_fixed_desc" => "Eine Geschwindigkeit, unabhängig von der Temperatur.",
         "fan_plan_fixed_zero_desc" => "Bei 0% übernimmt die Firmware: Ein manueller Wert von 0 bedeutet auf dieser Hardware nicht ausgeschaltet.",
         "fan_plan_max_desc" => "Volle Geschwindigkeit, die ganze Zeit.",
@@ -6273,6 +6280,7 @@ fn t_it(key: &str) -> &str {
         "fan_use_mode" => "Usa questa modalità",
         "fan_level_auto" => "Auto",
         "fan_no_pwm_note_ec" => "Su questo modello non si può impostare la velocità in percentuale.\nUsa Automatico, Max o una curva che alterna tra i due.",
+        "fan_presets_disabled_note" => "Le preimpostazioni delle ventole sono disattivate su questo modello: il suo controller è diverso da quello per cui sono state scritte.\nIl firmware continua a controllare le ventole.",
         "fan_plan_fixed_desc" => "Una sola velocità, indipendentemente dalla temperatura.",
         "fan_plan_fixed_zero_desc" => "Allo 0% subentra il firmware: su questo hardware, uno 0 manuale non equivale a spento.",
         "fan_plan_max_desc" => "Velocità massima, sempre.",
@@ -7113,6 +7121,7 @@ fn t_tr(key: &str) -> &str {
         "fan_use_mode" => "Bu modu kullan",
         "fan_level_auto" => "Oto",
         "fan_no_pwm_note_ec" => "Bu modelde fan hızı yüzde olarak ayarlanamaz.\nOtomatik, Maks veya ikisi arasında geçiş yapan bir eğri kullanın.",
+        "fan_presets_disabled_note" => "Fan ön ayarları bu modelde devre dışı: denetleyicisi, ön ayarların yazıldığı denetleyiciden farklı.\nFanları kontrol etmeye firmware devam eder.",
         "fan_plan_fixed_desc" => "Sıcaklık ne olursa olsun tek hız.",
         "fan_plan_fixed_zero_desc" => "%0'da bellenim devreye girer: bu donanımda elle girilen 0 değeri kapalı anlamına gelmez.",
         "fan_plan_max_desc" => "Her zaman tam hız.",
@@ -8063,6 +8072,7 @@ mod tests {
         "fan_discarded_toast", "fan_undo", "fan_band_below", "fan_band_between", "fan_band_above",
         "fan_step_lower", "fan_step_raise", "fan_coolboost_desc",
         "fan_plan_curve_ec_desc", "fan_use_mode", "fan_level_auto", "fan_no_pwm_note_ec",
+        "fan_presets_disabled_note",
     ];
 
     #[test]
@@ -8089,6 +8099,8 @@ mod tests {
         assert_eq!(t_en("fan_undo"), "Undo");
         assert_eq!(t_en("fan_band_above"), "{0} °C and up");
         assert_eq!(t_pt("fan_undo"), "Desfazer");
+        assert!(t_en("fan_presets_disabled_note").starts_with("Fan presets are disabled"));
+        assert!(t_pt("fan_presets_disabled_note").starts_with("As predefinições de ventoinha"));
         assert_eq!(t_pt("fan_band_above"), "{0} °C ou mais");
     }
 
