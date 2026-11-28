@@ -86,7 +86,22 @@ pub struct AiReply {
     pub action: Option<ToolCall>,
 }
 
-fn tools_schema() -> serde_json::Value {
+/// The tools offered to the model on this machine.
+///
+/// `set_coolboost` is left out unless `coolboost` (`caps.coolboost`): the
+/// CoolBoost byte is confirmed only on `dmi::COOLBOOST_EC_MODELS`, and a tool
+/// the model is shown is a tool it will call (issue #103).
+fn tools_schema(coolboost: bool) -> serde_json::Value {
+    let mut tools = all_tools_schema();
+    if !coolboost {
+        if let Some(list) = tools.as_array_mut() {
+            list.retain(|tool| tool["function"]["name"] != "set_coolboost");
+        }
+    }
+    tools
+}
+
+fn all_tools_schema() -> serde_json::Value {
     serde_json::json!([
         { "type": "function", "function": {
             "name": "set_thermal_profile",
@@ -189,7 +204,7 @@ const SYSTEM_PROMPT: &str = "You manage a laptop's hardware settings through a f
 /// structured, not language-dependent) must match the app's own UI
 /// language, not whatever the model defaults to (English, even for
 /// Portuguese input, going by small-model behavior observed in testing).
-fn system_prompt() -> String {
+fn system_prompt(coolboost: bool) -> String {
     let language_line = match crate::i18n::lang() {
         crate::i18n::Lang::Pt => "Always reply in Brazilian Portuguese (pt-BR), never in English.",
         crate::i18n::Lang::En => "Always reply in English.",
@@ -201,20 +216,28 @@ fn system_prompt() -> String {
         crate::i18n::Lang::It => "Always reply in Italian, never in English.",
         crate::i18n::Lang::Tr => "Always reply in Turkish, never in English.",
     };
-    format!("{} {}", SYSTEM_PROMPT, language_line)
+    // The prompt names set_coolboost in its cooling order. Where that tool is
+    // not offered, say so, so the model goes straight to the fan instead.
+    let coolboost_line = if coolboost {
+        ""
+    } else {
+        " set_coolboost is not available on this laptop: skip it wherever it is mentioned above."
+    };
+    format!("{} {}{}", SYSTEM_PROMPT, language_line, coolboost_line)
 }
 
 /// BLOCKING - must be called off the GTK main thread (spawn a std::thread).
 pub fn request_reply(p: OllamaParams) -> Result<AiReply, AiError> {
+    let coolboost = crate::hardware::capabilities::get().coolboost;
     let url = format!("{}/api/chat", p.base_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "model": p.model,
         "messages": [
-            {"role": "system", "content": system_prompt()},
+            {"role": "system", "content": system_prompt(coolboost)},
             {"role": "user", "content": p.user_message}
         ],
         "stream": false,
-        "tools": tools_schema(),
+        "tools": tools_schema(coolboost),
         // Explicit requirement: load the model, answer, unload - never sit
         // resident "just in case". The earlier false-"Ollama not running"
         // bug on big cold models was a too-short REQUEST_TIMEOUT (now
@@ -619,6 +642,31 @@ pub fn execute(tool: &ToolCall) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_names(schema: &serde_json::Value) -> Vec<String> {
+        schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn coolboost_tool_is_offered_only_where_coolboost_is_confirmed() {
+        let with = tool_names(&tools_schema(true));
+        let without = tool_names(&tools_schema(false));
+        assert!(with.iter().any(|n| n == "set_coolboost"));
+        assert!(!without.iter().any(|n| n == "set_coolboost"));
+        // Nothing else is dropped with it.
+        assert_eq!(without.len(), with.len() - 1);
+    }
+
+    #[test]
+    fn prompt_says_coolboost_is_missing_only_when_it_is() {
+        assert!(!system_prompt(true).contains("set_coolboost is not available"));
+        assert!(system_prompt(false).contains("set_coolboost is not available"));
+    }
 
     #[test]
     fn builds_thermal_profile() {
