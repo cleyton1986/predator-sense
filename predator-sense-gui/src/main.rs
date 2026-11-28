@@ -115,7 +115,8 @@ fn reload_css(scale: f64) {
 
 fn main() {
     // Claude Code hook: one lighting write, then exit - before GTK, D-Bus or
-    // the single-instance claim, so it never touches a running window.
+    // the single-instance claim, so it never touches a running window. The
+    // read-only lighting diagnostics print and exit the same way.
     let mut arguments = std::env::args().skip(1);
     match arguments.next().as_deref() {
         Some(predator_sense_protocol::internal::CLAUDE_CODE_HOOK_ARGUMENT) => {
@@ -125,6 +126,10 @@ fn main() {
             if let Err(e) = hardware::claude_code::remove_hooks_only() {
                 eprintln!("predator-sense: Claude Code hooks not removed: {e}");
             }
+            std::process::exit(0);
+        }
+        Some(hardware::lighting_diagnostics::DIAGNOSE_LIGHTING_ARGUMENT) => {
+            print!("{}", hardware::lighting_diagnostics::report());
             std::process::exit(0);
         }
         _ => {}
