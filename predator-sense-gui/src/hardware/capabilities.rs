@@ -154,7 +154,14 @@ const FAN_PRESET_VERIFIED: &[&str] = &["PH315-54"];
 ///   a Max write. Real fan control on this chassis is the predator_v4 WMI
 ///   PWM path (facer `.pwm = 1`), which does respond: pwm 255 -> ~6000 RPM,
 ///   pwm 128 -> ~3450 RPM.
-const FAN_PRESET_KNOWN_INCOMPATIBLE: &[&str] = &["PH317-55", "PH16-71"];
+/// - **PH317-56** (issue #104, `Seres-Clericer`, read-only EC dump, BIOS
+///   V1.13): with the firmware in Auto and nothing written, the EC holds
+///   0x21 = 0x50 but 0x22 = 0x55, not the 0x54 the PH315-54 Auto preset
+///   writes. No write was tested, but this is the PH317-55's own family and
+///   the readback already disagrees, so the PH315-54 bytes are not sent.
+///   Its facer quirk has no `.pwm`, so there is no WMI fallback here: Auto
+///   and Max are refused and the firmware keeps the fans.
+const FAN_PRESET_KNOWN_INCOMPATIBLE: &[&str] = &["PH317-55", "PH16-71", "PH317-56"];
 
 /// Every other Predator/Nitro model this project knows the name of, with no
 /// fan-preset report either way yet - `fan_preset_status_for` returns
@@ -187,7 +194,6 @@ const FAN_PRESET_KERNEL_KNOWN_MODELS: &[&str] = &[
     "PH315-55",
     "PH317-53",
     "PH317-54",
-    "PH317-56",
     "PH517-51",
     "PH517-52",
     "PH517-61",
@@ -342,6 +348,29 @@ mod tests {
         assert_eq!(
             fan_preset_status_for("Predator PH317-55"),
             FanPresetStatus::KnownIncompatible
+        );
+    }
+
+    #[test]
+    fn ph317_56_refuses_the_ph315_54_preset_bytes() {
+        // Issue #104: in Auto this EC reads 0x22 = 0x55, not the 0x54 the
+        // PH315-54 Auto preset writes, so the bytes must not be sent.
+        assert_eq!(
+            fan_preset_status_for("Predator PH317-56"),
+            FanPresetStatus::KnownIncompatible
+        );
+        assert_eq!(
+            fan_preset_status_for("predator ph317-56"),
+            FanPresetStatus::KnownIncompatible
+        );
+        // Its neighbours keep their own status: only the reported model moves.
+        assert_eq!(
+            fan_preset_status_for("Predator PH317-54"),
+            FanPresetStatus::Unverified
+        );
+        assert_eq!(
+            fan_preset_status_for("Predator PH317-56X"),
+            FanPresetStatus::Unverified
         );
     }
 
