@@ -4002,6 +4002,72 @@ static ssize_t backlight_timeout_store(struct device *dev, struct device_attribu
 static DEVICE_ATTR_RW(backlight_timeout);
 
 /*
+ * CoolBoost through the same WMID_GUID3 u64 Set/Get Function methods the
+ * Windows app uses (issues #97/#103), instead of a raw EC byte whose offset
+ * differs between EC generations. Encoding from the official app: Set takes
+ * 0x7 with the on/off flag at bit 16; Get takes 0x207. In both answers byte 0
+ * is the status (0 = success) and, for Get, byte 1 is the state (1 = on).
+ *
+ * Created at bind only when the Get call answers with status 0, like
+ * discrete_gpu_mode: the firmware decides, not a model list. The probe only
+ * reads, it never writes.
+ */
+#define ACER_COOLBOOST_GET_ARG		0x207ULL
+#define ACER_COOLBOOST_SET_ARG		0x7ULL
+#define ACER_COOLBOOST_SET_SHIFT	16
+
+static int acer_coolboost_get(bool *enabled)
+{
+	acpi_status status;
+	u64 result;
+
+	status = WMI_function_execute_u64(ACER_WMID_GET_FUNCTION,
+					   ACER_COOLBOOST_GET_ARG, &result);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+	if (result & 0xFF)
+		return -EOPNOTSUPP;
+
+	*enabled = ((result >> 8) & 0xFF) == 1;
+	return 0;
+}
+
+static ssize_t coolboost_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	bool enabled;
+	int err;
+
+	err = acer_coolboost_get(&enabled);
+	if (err)
+		return err;
+
+	return sysfs_emit(buf, "%d\n", enabled);
+}
+
+static ssize_t coolboost_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	acpi_status status;
+	u64 result;
+	u8 value;
+
+	if (kstrtou8(buf, 0, &value) || value > 1)
+		return -EINVAL;
+
+	status = WMI_function_execute_u64(ACER_WMID_SET_FUNCTION,
+					   ACER_COOLBOOST_SET_ARG |
+					   ((u64)value << ACER_COOLBOOST_SET_SHIFT),
+					   &result);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+	if (result & 0xFF)
+		return -EIO;
+
+	return count;
+}
+static DEVICE_ATTR_RW(coolboost);
+
+/*
  * Raw thermal-profile access.
  *
  * platform_profile only exposes the subset of modes this driver knows how to
@@ -5380,6 +5446,20 @@ static int acer_platform_probe(struct platform_device *device)
 		dev_warn(&device->dev, "failed to create backlight_timeout sysfs attribute\n");
 
 	/*
+	 * CoolBoost: created only when the firmware answers the WMI read with
+	 * status 0, see coolboost_show(). Read-only probe.
+	 */
+	{
+		bool coolboost_on;
+
+		if (wmi_has_guid(WMID_GUID3) && !acer_coolboost_get(&coolboost_on)) {
+			if (device_create_file(&device->dev, &dev_attr_coolboost))
+				dev_warn(&device->dev,
+					 "failed to create coolboost sysfs attribute\n");
+		}
+	}
+
+	/*
 	 * GPU mux: created only when the firmware answers the read with a valid
 	 * mode, see discrete_gpu_mode_show().
 	 */
@@ -5447,6 +5527,7 @@ static void acer_platform_remove(struct platform_device *device)
 {
 	device_remove_file(&device->dev, &dev_attr_turbo_state);
 	device_remove_file(&device->dev, &dev_attr_backlight_timeout);
+	device_remove_file(&device->dev, &dev_attr_coolboost);
 	device_remove_file(&device->dev, &dev_attr_discrete_gpu_mode);
 	device_remove_file(&device->dev, &dev_attr_thermal_profile);
 	device_remove_file(&device->dev, &dev_attr_thermal_profile_supported);

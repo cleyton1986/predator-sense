@@ -88,9 +88,10 @@ pub struct AiReply {
 
 /// The tools offered to the model on this machine.
 ///
-/// `set_coolboost` is left out unless `coolboost` (`caps.coolboost`): the
-/// CoolBoost byte is confirmed only on `dmi::COOLBOOST_EC_MODELS`, and a tool
-/// the model is shown is a tool it will call (issue #103).
+/// `set_coolboost` is left out unless `coolboost` (`caps.coolboost`): without
+/// the WMI attribute the CoolBoost byte is confirmed only on
+/// `dmi::COOLBOOST_EC_MODELS`, and a tool the model is shown is a tool it will
+/// call (issue #103).
 fn tools_schema(coolboost: bool) -> serde_json::Value {
     let mut tools = all_tools_schema();
     if !coolboost {

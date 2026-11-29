@@ -10,6 +10,7 @@ use predator_sense_protocol::backlight;
 use predator_sense_protocol::base64_lite;
 use predator_sense_protocol::grub_splash;
 use predator_sense_protocol::battery;
+use predator_sense_protocol::coolboost;
 use predator_sense_protocol::dmi;
 use predator_sense_protocol::helper::{
     Action as HelperAction, CpuGovernor, EnergyPreference, Switch, OPTIONAL_VALUE_SKIP,
@@ -250,23 +251,24 @@ fn require_24bit_keyboard(product: &str) -> AppResult {
     }
 }
 
-/// Refuses CoolBoost on a chassis not in `dmi::COOLBOOST_EC_MODELS`
-/// (`product` is its DMI name), as the GUI does. CoolBoost is a raw write to
-/// EC offset 0x10, confirmed only there; on another EC generation it rewrites
-/// a byte of unknown meaning (issue #103). The read is refused too, since a
-/// value from that byte says nothing about CoolBoost. The write goes through
+/// Picks where CoolBoost lives on this machine (`product` is its DMI name),
+/// with the same rule as the GUI (`coolboost::backend`). The facer
+/// `coolboost` attribute wins when it exists: it wraps the WMI call the
+/// Windows app uses and facer creates it only where the firmware answers.
+/// Without it, the raw EC write at offset 0x10 is allowed only on
+/// `dmi::COOLBOOST_EC_MODELS`; on another EC generation it rewrites a byte of
+/// unknown meaning (issue #103), and the read is refused too, since a value
+/// from that byte says nothing about CoolBoost. The write goes through
 /// pkexec, which clears the environment, and `dmi::product_name` ignores
 /// `PREDATOR_SENSE_FORCE_MODEL` as root anyway, so the override cannot widen
 /// it.
-fn require_coolboost_model(product: &str) -> AppResult {
-    if dmi::matches_model(product, dmi::COOLBOOST_EC_MODELS) {
-        Ok(())
-    } else {
-        Err(fail(format!(
-            "CoolBoost is only confirmed on {:?}; this is '{product}'",
+fn coolboost_backend(sysfs: &Path, product: &str) -> AppResult<coolboost::Backend> {
+    coolboost::backend(sysfs.join(coolboost::SYSFS_ATTR).exists(), product).ok_or_else(|| {
+        fail(format!(
+            "CoolBoost has no WMI attribute here and its EC byte is only confirmed on {:?}; this is '{product}'",
             dmi::COOLBOOST_EC_MODELS
-        )))
-    }
+        ))
+    })
 }
 
 /// One command of the 24-bit family, only on a chassis with that keyboard
@@ -1075,14 +1077,27 @@ fn run_with_paths(args: &[String], sysfs: &Path, ec: &Path) -> AppResult {
             println!("{}", preset.map(FanPreset::as_str).unwrap_or("unknown"));
             Ok(())
         }
-        HelperAction::CoolBoost => {
-            require_coolboost_model(dmi::product_name())?;
-            ec_bool_write(&args[1], ec, EcRegister::CoolBoost)
-        }
-        HelperAction::CoolBoostRead => {
-            require_coolboost_model(dmi::product_name())?;
-            ec_print(ec, EcRegister::CoolBoost)
-        }
+        HelperAction::CoolBoost => match coolboost_backend(sysfs, dmi::product_name())? {
+            coolboost::Backend::Wmi => {
+                let enabled = parse_bool(&args[1])?;
+                write_attr(
+                    "coolboost",
+                    bool_str(enabled),
+                    &sysfs.join(coolboost::SYSFS_ATTR),
+                )
+            }
+            coolboost::Backend::Ec => ec_bool_write(&args[1], ec, EcRegister::CoolBoost),
+        },
+        HelperAction::CoolBoostRead => match coolboost_backend(sysfs, dmi::product_name())? {
+            coolboost::Backend::Wmi => {
+                println!(
+                    "{}",
+                    read_attr("coolboost", &sysfs.join(coolboost::SYSFS_ATTR))?
+                );
+                Ok(())
+            }
+            coolboost::Backend::Ec => ec_print(ec, EcRegister::CoolBoost),
+        },
         HelperAction::BatteryLimit => {
             let enabled = parse_bool(&args[1])?;
             let threshold = if enabled {
@@ -4089,12 +4104,62 @@ mod tests {
     }
 
     #[test]
-    fn coolboost_is_refused_off_its_confirmed_models() {
-        assert_eq!(require_coolboost_model("Predator PH315-54"), Ok(()));
+    fn coolboost_ec_is_refused_off_its_confirmed_models() {
+        // No facer `coolboost` attribute in an empty tree: the EC rule alone.
+        let fixture = TempDir::new().unwrap();
+        let sysfs = fixture.path();
+        assert_eq!(
+            coolboost_backend(sysfs, "Predator PH315-54"),
+            Ok(coolboost::Backend::Ec)
+        );
         // Issue #103: 0x10 is not known to be CoolBoost on this EC.
-        assert!(require_coolboost_model("Predator PHN16-73").is_err());
-        assert!(require_coolboost_model("Predator PH315-54X").is_err());
-        assert!(require_coolboost_model("").is_err());
+        assert!(coolboost_backend(sysfs, "Predator PHN16-73").is_err());
+        assert!(coolboost_backend(sysfs, "Predator PH315-54X").is_err());
+        assert!(coolboost_backend(sysfs, "").is_err());
+    }
+
+    #[test]
+    fn coolboost_uses_the_wmi_attribute_wherever_facer_created_it() {
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), coolboost::SYSFS_ATTR, "0");
+        for product in ["Predator PH315-54", "Predator PHN16-73", ""] {
+            assert_eq!(
+                coolboost_backend(fixture.path(), product),
+                Ok(coolboost::Backend::Wmi)
+            );
+        }
+    }
+
+    #[test]
+    fn coolboost_write_goes_to_the_wmi_attribute_and_never_the_ec() {
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), coolboost::SYSFS_ATTR, "0");
+        let ec = fixture.path().join("unused-ec-device");
+
+        run_with_paths(
+            &[HelperAction::CoolBoost.as_str().into(), "1".into()],
+            fixture.path(),
+            &ec,
+        )
+        .unwrap();
+        assert_eq!(read(fixture.path(), coolboost::SYSFS_ATTR), "1");
+
+        // Only 0 or 1 reach the attribute.
+        assert!(run_with_paths(
+            &[HelperAction::CoolBoost.as_str().into(), "2".into()],
+            fixture.path(),
+            &ec,
+        )
+        .is_err());
+        assert_eq!(read(fixture.path(), coolboost::SYSFS_ATTR), "1");
+
+        run_with_paths(
+            &[HelperAction::CoolBoostRead.as_str().into()],
+            fixture.path(),
+            &ec,
+        )
+        .unwrap();
+        assert!(!ec.exists());
     }
 
     #[test]
