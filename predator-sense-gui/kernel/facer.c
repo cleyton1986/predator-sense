@@ -536,6 +536,12 @@ struct quirk_entry {
 	u8 gpu_fans;
 	u8 predator_v4;
 	u8 pwm;
+	/*
+	 * Read-only fan_behavior attribute (WMI method 15) on any kernel, for
+	 * models whose WMI fan path is still being verified on kernels below
+	 * 6.14, where the PWM path is not built. Never writes anything.
+	 */
+	u8 wmi_fan_behavior_read;
 	u8 four_zone_kb;
 	u8 lightbar_zones;
 	/* Physical base of the EC window ERM2, for direct light bar colours. */
@@ -731,10 +737,19 @@ static struct quirk_entry quirk_acer_predator_ph317_54 = {
 	.gpu_fans = 1,
 	.pwm = 1,
 };
+/*
+ * PH317-56, issue #104: the EC fan preset bytes differ from the PH315-54's,
+ * so the app refuses them here. The official app drives Auto/Max through
+ * the WMI fan behavior methods (14/15) instead, and the WMI fan RPM readings
+ * already match the EC on this model. Step 1 is read only: fan_behavior
+ * reports what method 15 answers, so the owner can check it before any
+ * write is enabled.
+ */
 static struct quirk_entry quirk_acer_predator_ph317_56 = {
 	.turbo = 1,
 	.cpu_fans = 1,
 	.gpu_fans = 1,
+	.wmi_fan_behavior_read = 1,
 };
 static struct quirk_entry quirk_acer_predator_ph517_51 = {
 	.turbo = 1,
@@ -2409,6 +2424,54 @@ static void WMID_gaming_set_fan_mode(u8 fan_mode)
 }
 
 /*
+ * Reading the fan behavior (method 15) only needs wmi_evaluate_method and
+ * FIELD_GET, like WMI_gaming_execute_u32_u64() above, so it is built on every
+ * kernel: the read-only fan_behavior attribute uses it below 6.14 too. The
+ * write side (method 14) and the fan speed methods stay with the PWM path.
+ */
+static int WMID_gaming_get_fan_behavior_raw(u16 fan_bitmap, u64 *result)
+{
+	acpi_status status;
+	u32 input = 0;
+
+	input |= FIELD_PREP(ACER_GAMING_FAN_BEHAVIOR_ID_MASK, fan_bitmap);
+	status = WMI_gaming_execute_u32_u64(ACER_WMID_GET_GAMING_FAN_BEHAVIOR_METHODID, input,
+					    result);
+	if (ACPI_FAILURE(status))
+		return -EIO;
+
+	if (FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_STATUS_MASK, *result))
+		return -EIO;
+
+	return 0;
+}
+
+static int WMID_gaming_get_fan_behavior(u16 fan_bitmap, enum acer_wmi_gaming_fan_mode *mode)
+{
+	u64 result;
+	int value;
+	int err;
+
+	err = WMID_gaming_get_fan_behavior_raw(fan_bitmap, &result);
+	if (err)
+		return err;
+
+	if (fan_bitmap & ACER_GAMING_FAN_BEHAVIOR_CPU)
+		value = FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_GET_CPU_MODE_MASK, result);
+	else if (fan_bitmap & ACER_GAMING_FAN_BEHAVIOR_GPU)
+		value = FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_GET_GPU_MODE_MASK, result);
+	else
+		return -EINVAL;
+
+	if (value < ACER_WMID_FAN_MODE_AUTO || value > ACER_WMID_FAN_MODE_CUSTOM)
+		return -ENXIO;
+
+	*mode = value;
+
+	return 0;
+}
+
+/*
  * PWM fan control via WMI gaming methods (ported from mainline acer-wmi).
  * Uses methods 14-17. Safe: pure WMI, no raw EC writes.
  * Requires WMI_gaming_execute_u32_u64 (kernel >= 6.14). On older kernels PWM
@@ -2436,37 +2499,6 @@ static int WMID_gaming_set_fan_behavior(u16 fan_bitmap, enum acer_wmi_gaming_fan
 
 	if (FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_STATUS_MASK, result))
 		return -EIO;
-
-	return 0;
-}
-
-static int WMID_gaming_get_fan_behavior(u16 fan_bitmap, enum acer_wmi_gaming_fan_mode *mode)
-{
-	acpi_status status;
-	u32 input = 0;
-	u64 result;
-	int value;
-
-	input |= FIELD_PREP(ACER_GAMING_FAN_BEHAVIOR_ID_MASK, fan_bitmap);
-	status = WMI_gaming_execute_u32_u64(ACER_WMID_GET_GAMING_FAN_BEHAVIOR_METHODID, input,
-					    &result);
-	if (ACPI_FAILURE(status))
-		return -EIO;
-
-	if (FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_STATUS_MASK, result))
-		return -EIO;
-
-	if (fan_bitmap & ACER_GAMING_FAN_BEHAVIOR_CPU)
-		value = FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_GET_CPU_MODE_MASK, result);
-	else if (fan_bitmap & ACER_GAMING_FAN_BEHAVIOR_GPU)
-		value = FIELD_GET(ACER_GAMING_FAN_BEHAVIOR_GET_GPU_MODE_MASK, result);
-	else
-		return -EINVAL;
-
-	if (value < ACER_WMID_FAN_MODE_AUTO || value > ACER_WMID_FAN_MODE_CUSTOM)
-		return -ENXIO;
-
-	*mode = value;
 
 	return 0;
 }
@@ -4179,6 +4211,63 @@ static ssize_t thermal_profile_supported_show(struct device *dev, struct device_
 static DEVICE_ATTR_RO(thermal_profile_supported);
 
 /*
+ * fan_behavior (read only, 0444): what the firmware reports for each fan
+ * group through WMI method 15, the read side of the Auto/Max call the
+ * official app uses. Created only for quirks with wmi_fan_behavior_read, and
+ * it never writes: no method 14 call here, at probe or anywhere else.
+ *
+ * One line, one "group=value" pair per fan group the quirk declares:
+ *   cpu=auto gpu=max
+ * value is auto, max or custom; raw:0x... when the firmware answers with a
+ * mode outside those three (the whole 64-bit result, so nothing is lost);
+ * error:<errno> when the call itself failed for that group.
+ */
+static int fan_behavior_emit(char *buf, int len, const char *group, u16 fan_bitmap)
+{
+	enum acer_wmi_gaming_fan_mode mode;
+	u64 raw;
+	int err;
+
+	err = WMID_gaming_get_fan_behavior(fan_bitmap, &mode);
+	if (!err) {
+		const char *name;
+
+		switch (mode) {
+		case ACER_WMID_FAN_MODE_AUTO:
+			name = "auto";
+			break;
+		case ACER_WMID_FAN_MODE_TURBO:
+			name = "max";
+			break;
+		default:
+			name = "custom";
+			break;
+		}
+		return sysfs_emit_at(buf, len, "%s%s=%s", len ? " " : "", group, name);
+	}
+
+	if (err == -ENXIO && !WMID_gaming_get_fan_behavior_raw(fan_bitmap, &raw))
+		return sysfs_emit_at(buf, len, "%s%s=raw:0x%llx", len ? " " : "", group, raw);
+
+	return sysfs_emit_at(buf, len, "%s%s=error:%d", len ? " " : "", group, err);
+}
+
+static ssize_t fan_behavior_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int len = 0;
+
+	if (quirks->cpu_fans)
+		len += fan_behavior_emit(buf, len, "cpu", ACER_GAMING_FAN_BEHAVIOR_CPU);
+	if (quirks->gpu_fans)
+		len += fan_behavior_emit(buf, len, "gpu", ACER_GAMING_FAN_BEHAVIOR_GPU);
+
+	len += sysfs_emit_at(buf, len, "\n");
+
+	return len;
+}
+static DEVICE_ATTR_RO(fan_behavior);
+
+/*
  * GPU mux switch (hybrid vs discrete-only), the same misc-setting index the
  * Windows app uses (Set_System_GPUMode / Get_GPUMode_Support, index 2): 1 is
  * hybrid, 2 is discrete only. The attribute is only created when the
@@ -5460,6 +5549,15 @@ static int acer_platform_probe(struct platform_device *device)
 	}
 
 	/*
+	 * Read only, and only where the quirk asks for it (PH317-56, issue
+	 * #104). Created without calling the firmware: the read happens when
+	 * userspace opens the file, so binding the driver sends nothing new.
+	 */
+	if (quirks->wmi_fan_behavior_read &&
+	    device_create_file(&device->dev, &dev_attr_fan_behavior))
+		dev_warn(&device->dev, "failed to create fan_behavior sysfs attribute\n");
+
+	/*
 	 * GPU mux: created only when the firmware answers the read with a valid
 	 * mode, see discrete_gpu_mode_show().
 	 */
@@ -5531,6 +5629,7 @@ static void acer_platform_remove(struct platform_device *device)
 	device_remove_file(&device->dev, &dev_attr_discrete_gpu_mode);
 	device_remove_file(&device->dev, &dev_attr_thermal_profile);
 	device_remove_file(&device->dev, &dev_attr_thermal_profile_supported);
+	device_remove_file(&device->dev, &dev_attr_fan_behavior);
 	/* No-ops when predator_v4 was false and these were never created. */
 	device_remove_file(&device->dev, &dev_attr_mode_cycle_ac);
 	device_remove_file(&device->dev, &dev_attr_mode_cycle_battery);
