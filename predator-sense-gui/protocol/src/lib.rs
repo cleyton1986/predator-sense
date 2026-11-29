@@ -923,23 +923,6 @@ pub mod battery {
     }
 }
 
-/// Raw firmware thermal profiles: the shared shape of a calibration.
-///
-/// `platform_profile` only exposes the modes the kernel driver knows how to
-/// name, and on at least one firmware (Predator PHN16-73, Arrow Lake) that
-/// naming does not follow the power order at all: the mode the driver calls
-/// `low-power` is the second *strongest*, and the firmware's strongest and
-/// weakest modes have no name, so they cannot be reached through it. Rather
-/// than carry a corrected table per model, the GUI probes each index the
-/// firmware advertises and ranks them by the power limit it observes.
-///
-/// The result is written once by the GUI and then read by three independent
-/// consumers - the GUI itself, the hotkey daemon that cycles the profile from
-/// the physical key, and the privileged helper that reapplies it at boot - so
-/// the types, the ranking rules and the file location all live here. An
-/// earlier revision hand-parsed the JSON in the daemon and resolved the path
-/// differently there, which silently disagreed with the GUI under a custom
-/// `XDG_CONFIG_HOME`.
 /// Where CoolBoost is read and written. One choice for the GUI and for the
 /// privileged helper, so both reach the same backend.
 pub mod coolboost {
@@ -981,6 +964,23 @@ pub mod coolboost {
     }
 }
 
+/// Raw firmware thermal profiles: the shared shape of a calibration.
+///
+/// `platform_profile` only exposes the modes the kernel driver knows how to
+/// name, and on at least one firmware (Predator PHN16-73, Arrow Lake) that
+/// naming does not follow the power order at all: the mode the driver calls
+/// `low-power` is the second *strongest*, and the firmware's strongest and
+/// weakest modes have no name, so they cannot be reached through it. Rather
+/// than carry a corrected table per model, the GUI probes each index the
+/// firmware advertises and ranks them by the power limit it observes.
+///
+/// The result is written once by the GUI and then read by three independent
+/// consumers - the GUI itself, the hotkey daemon that cycles the profile from
+/// the physical key, and the privileged helper that reapplies it at boot - so
+/// the types, the ranking rules and the file location all live here. An
+/// earlier revision hand-parsed the JSON in the daemon and resolved the path
+/// differently there, which silently disagreed with the GUI under a custom
+/// `XDG_CONFIG_HOME`.
 pub mod thermal_profile {
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
