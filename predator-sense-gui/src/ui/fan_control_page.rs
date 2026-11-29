@@ -449,8 +449,9 @@ pub fn build() -> gtk::Widget {
     title_row.append(&use_mode);
 
     // CoolBoost is a firmware boost, not a plan and not per mode, so it sits
-    // with the page title rather than under "Fans for". Only on a model whose
-    // EC is confirmed to keep it at 0x10 (`caps.coolboost`, issue #103).
+    // with the page title rather than under "Fans for". Only where the firmware
+    // answers the WMI call or the EC is confirmed to keep it at 0x10
+    // (`caps.coolboost`, issue #103).
     if caps.coolboost {
         let cb_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let desc = crate::i18n::t("fan_coolboost_desc");

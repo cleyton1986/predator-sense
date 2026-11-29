@@ -940,6 +940,47 @@ pub mod battery {
 /// earlier revision hand-parsed the JSON in the daemon and resolved the path
 /// differently there, which silently disagreed with the GUI under a custom
 /// `XDG_CONFIG_HOME`.
+/// Where CoolBoost is read and written. One choice for the GUI and for the
+/// privileged helper, so both reach the same backend.
+pub mod coolboost {
+    use crate::dmi;
+
+    /// `coolboost` attribute of the out-of-tree `facer` module, relative to a
+    /// sysfs root. It wraps the WMI Set/Get Function calls the Windows app
+    /// uses, and facer creates it only when the firmware answers the read, so
+    /// its existence is the capability check.
+    pub const SYSFS_ATTR: &str = "devices/platform/acer-wmi/coolboost";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Backend {
+        /// The facer `coolboost` attribute (WMI, any model whose firmware answers).
+        Wmi,
+        /// Raw EC offset 0x10, only on `dmi::COOLBOOST_EC_MODELS`.
+        Ec,
+    }
+
+    /// The WMI attribute wins when it exists. Otherwise the EC byte, only on a
+    /// chassis where it is confirmed. `None` means CoolBoost is not offered.
+    pub fn backend(wmi_attr_exists: bool, product_name: &str) -> Option<Backend> {
+        if wmi_attr_exists {
+            Some(Backend::Wmi)
+        } else if dmi::matches_model(product_name, dmi::COOLBOOST_EC_MODELS) {
+            Some(Backend::Ec)
+        } else {
+            None
+        }
+    }
+
+    /// Parses what the `coolboost` attribute prints: `0` or `1`.
+    pub fn parse_state(raw: &str) -> Option<bool> {
+        match raw.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    }
+}
+
 pub mod thermal_profile {
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
@@ -2548,7 +2589,9 @@ pub mod dmi {
     pub const CHICONY_24BIT_MODELS: &[&str] = &["PH16-71"];
 
     /// Chassis whose EC is confirmed to hold the CoolBoost latch at offset
-    /// 0x10 (the helper's `coolboost` / `coolboost-read`).
+    /// 0x10 (the helper's `coolboost` / `coolboost-read`). Only the fallback:
+    /// where facer created the WMI `coolboost` attribute, that is used
+    /// instead on any model (`coolboost::backend`).
     ///
     /// The offset came over from the original port, written for this
     /// project's own PH315-54, and was then sent to every model with
@@ -2556,8 +2599,8 @@ pub mod dmi {
     /// or nothing: on a PHN16-73 (issue #103) CoolBoost changed no RPM and
     /// the byte read back differently from what was written, so the app was
     /// writing an unknown EC byte on every start. One list for the GUI, which
-    /// offers the switch only here, and for the privileged helper, which
-    /// refuses the write anywhere else. Add a model only once someone has
+    /// offers the EC switch only here, and for the privileged helper, which
+    /// refuses the EC write anywhere else. Add a model only once someone has
     /// confirmed the byte on real hardware.
     pub const COOLBOOST_EC_MODELS: &[&str] = &["PH315-54"];
 
@@ -2758,6 +2801,27 @@ mod dmi_tests {
             "Predator PHN16-73",
             dmi::COOLBOOST_EC_MODELS
         ));
+    }
+
+    #[test]
+    fn coolboost_prefers_the_wmi_attribute_and_keeps_the_ec_fallback() {
+        use crate::coolboost::{backend, Backend};
+        // The firmware answered the WMI read: any model, the EC list included.
+        assert_eq!(backend(true, "Predator PHN16-73"), Some(Backend::Wmi));
+        assert_eq!(backend(true, "Predator PH315-54"), Some(Backend::Wmi));
+        // No attribute (older facer, or the firmware refused): EC only where confirmed.
+        assert_eq!(backend(false, "Predator PH315-54"), Some(Backend::Ec));
+        assert_eq!(backend(false, "Predator PHN16-73"), None);
+        assert_eq!(backend(false, ""), None);
+    }
+
+    #[test]
+    fn coolboost_attribute_values_parse_strictly() {
+        use crate::coolboost::parse_state;
+        assert_eq!(parse_state("0\n"), Some(false));
+        assert_eq!(parse_state("1\n"), Some(true));
+        assert_eq!(parse_state("2\n"), None);
+        assert_eq!(parse_state(""), None);
     }
 
     #[test]

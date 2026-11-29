@@ -1,6 +1,8 @@
 use predator_sense_protocol::helper::{
     Action as HelperAction, FanMode as HelperFanMode, PwmControlMode, PERCENT_MAX, PWM_VALUE_MAX,
 };
+use predator_sense_protocol::{coolboost, thermal_profile};
+use std::path::{Path, PathBuf};
 
 /// Fan control modes
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,12 +120,43 @@ pub fn get_fan_mode() -> Option<FanMode> {
     }
 }
 
+/// Where CoolBoost lives on this machine, or `None` when it is not offered.
+///
+/// The facer `coolboost` attribute comes first: it wraps the WMI call the
+/// Windows app uses, and facer creates it only where the firmware answers
+/// (issues #97/#103). Without it, the raw EC byte at 0x10 is used only on
+/// `dmi::COOLBOOST_EC_MODELS`, and only with `/dev/ec` present. The helper
+/// picks the same backend with the same rule (`coolboost::backend`).
+pub fn coolboost_backend() -> Option<coolboost::Backend> {
+    choose_coolboost_backend(
+        coolboost_attr().exists(),
+        Path::new("/dev/ec").exists(),
+        predator_sense_protocol::dmi::product_name(),
+    )
+}
+
+fn choose_coolboost_backend(
+    wmi_attr_exists: bool,
+    ec_device_exists: bool,
+    product: &str,
+) -> Option<coolboost::Backend> {
+    match coolboost::backend(wmi_attr_exists, product)? {
+        coolboost::Backend::Ec if !ec_device_exists => None,
+        backend => Some(backend),
+    }
+}
+
+fn coolboost_attr() -> PathBuf {
+    Path::new(thermal_profile::SYSFS_ROOT).join(coolboost::SYSFS_ATTR)
+}
+
 /// Toggle CoolBoost on/off.
 ///
-/// Refused off `caps.coolboost`: CoolBoost is one raw EC byte (0x10) known to
-/// mean CoolBoost only on `dmi::COOLBOOST_EC_MODELS`. Checked here rather than
-/// only where the switch is built, so every caller (the AI assistant
-/// included) gets the same answer. The helper refuses too.
+/// Refused off `caps.coolboost`. Checked here rather than only where the
+/// switch is built, so every caller (the AI assistant included) gets the
+/// same answer. The write always goes through the privileged helper, which
+/// picks the WMI attribute or the EC byte by the same rule and refuses
+/// anywhere else.
 pub fn set_coolboost(enabled: bool) -> Result<(), String> {
     if !crate::hardware::capabilities::get().coolboost {
         return Err(coolboost_unsupported());
@@ -131,26 +164,34 @@ pub fn set_coolboost(enabled: bool) -> Result<(), String> {
     crate::hardware::helper::write_switch(HelperAction::CoolBoost, enabled)
 }
 
-/// Read CoolBoost state from EC.
+/// Read CoolBoost state.
 ///
-/// `None` when the model is not on the CoolBoost list or the read failed.
-/// This used to turn a failed read into `false`, so the page showed Off with
-/// CoolBoost on and nothing in the log said why (issue #103). The failure is
-/// logged and the caller decides what to show.
+/// `None` when CoolBoost is not offered here or the read failed. This used to
+/// turn a failed read into `false`, so the page showed Off with CoolBoost on
+/// and nothing in the log said why (issue #103). The failure is logged and
+/// the caller decides what to show. The WMI attribute is world-readable, so
+/// it is read directly; the EC byte needs the helper.
 pub fn get_coolboost() -> Option<bool> {
     if !crate::hardware::capabilities::get().coolboost {
         return None;
     }
-    let state = crate::hardware::helper::read_switch(HelperAction::CoolBoostRead);
+    let state = match coolboost_backend()? {
+        coolboost::Backend::Wmi => std::fs::read_to_string(coolboost_attr())
+            .ok()
+            .and_then(|raw| coolboost::parse_state(&raw)),
+        coolboost::Backend::Ec => {
+            crate::hardware::helper::read_switch(HelperAction::CoolBoostRead)
+        }
+    };
     if state.is_none() {
-        crate::hardware::applog::error("CoolBoost: reading the EC state failed");
+        crate::hardware::applog::error("CoolBoost: reading the state failed");
     }
     state
 }
 
 fn coolboost_unsupported() -> String {
     format!(
-        "CoolBoost is only confirmed on {:?}; this is '{}'",
+        "CoolBoost has no WMI attribute here and its EC byte is only confirmed on {:?}; this is '{}'",
         predator_sense_protocol::dmi::COOLBOOST_EC_MODELS,
         crate::hardware::capabilities::get().model
     )
@@ -960,6 +1001,27 @@ pub fn write_for(target: CurveAction, pwm_available: bool) -> Option<FanWrite> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coolboost_backend_prefers_wmi_and_needs_the_ec_device_for_the_fallback() {
+        use coolboost::Backend;
+        // The WMI attribute needs neither /dev/ec nor a listed model.
+        assert_eq!(
+            choose_coolboost_backend(true, false, "Predator PHN16-73"),
+            Some(Backend::Wmi)
+        );
+        assert_eq!(
+            choose_coolboost_backend(true, true, "Predator PH315-54"),
+            Some(Backend::Wmi)
+        );
+        // Without it, the EC byte as before: listed model and /dev/ec.
+        assert_eq!(
+            choose_coolboost_backend(false, true, "Predator PH315-54"),
+            Some(Backend::Ec)
+        );
+        assert_eq!(choose_coolboost_backend(false, false, "Predator PH315-54"), None);
+        assert_eq!(choose_coolboost_backend(false, true, "Predator PHN16-73"), None);
+    }
 
     #[test]
     fn presets_are_refused_only_on_known_incompatible_models_without_pwm() {
