@@ -286,7 +286,7 @@ fn open_controller() -> Result<(File, PathBuf), String> {
 /// Linux hidraw encodes the feature report length in the ioctl request.
 /// Keeping this dynamic is required because the ENEK5130 reports have
 /// different lengths (for example, A2 is two bytes and A4 is eleven).
-fn hid_feature_ioctl(operation: u8, len: usize) -> libc::c_ulong {
+pub(crate) fn hid_feature_ioctl(operation: u8, len: usize) -> libc::c_ulong {
     (0xc000_0000u64 | ((len as u64) << 16) | ((b'H' as u64) << 8) | operation as u64)
         as libc::c_ulong
 }

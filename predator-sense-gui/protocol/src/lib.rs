@@ -3534,3 +3534,5 @@ mod keyboard_tests {
 }
 
 pub mod sunrex;
+
+pub mod ec_lighting;

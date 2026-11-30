@@ -2,8 +2,15 @@
 //! and lighting device files this machine exposes, in plain text meant to be
 //! pasted into an issue.
 //!
-//! It only reads sysfs and lists `/dev`. It never opens a `/dev/hidraw*`
-//! node, never issues an ioctl and never sends a feature report.
+//! By default it only reads sysfs and lists `/dev`. It never opens a
+//! `/dev/hidraw*` node, never issues an ioctl and never sends a feature
+//! report.
+//!
+//! With `--probe` (explicit, usually as root) it also opens, read-only, the
+//! hidraw nodes whose report descriptor has the usage page `0xFF5A` and
+//! declares feature report `A1`, and issues one `HIDIOCGFEATURE` for `A1` on
+//! each: the target list the official app reads first. No `HIDIOCSFEATURE`,
+//! no `write()`, no output report, on any node.
 //!
 //! The point is the EC lighting controller of the PredatorSense 5.x
 //! generation: the official app does not look it up by vendor/product ID but
@@ -11,16 +18,30 @@
 //! EC (`1025:174B`) that collection would sit on the same hidraw node as the
 //! mode key, so only parsing the report descriptor tells whether it exists.
 
+use predator_sense_protocol::ec_lighting;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 /// Command-line switch that prints this report and exits.
 pub const DIAGNOSE_LIGHTING_ARGUMENT: &str = "--diagnose-lighting";
 
+/// Second switch: also read feature report `A1` of the `0xFF5A` nodes.
+pub const PROBE_ARGUMENT: &str = "--probe";
+
+/// How the probe asks to be run again when the node is root-only.
+const PROBE_AS_ROOT: &str = "sudo /opt/predator-sense/predator-sense --diagnose-lighting --probe";
+
+/// Largest `A1` buffer the probe asks for (report ID included). Real target
+/// lists are a few bytes; this only bounds a bogus descriptor.
+const PROBE_MAX_LEN: usize = 1 + 255;
+
 /// Usage Page of the EC lighting controller the PredatorSense 5.x lighting
 /// libraries accept (`HIDP_CAPS.UsagePage == 0xFF5A`).
-pub const EC_LIGHTING_USAGE_PAGE: u16 = 0xFF5A;
+pub const EC_LIGHTING_USAGE_PAGE: u16 = ec_lighting::USAGE_PAGE;
 
 /// Usage Page of the EC status collection the official lighting service
 /// opens on `1025:174B` (mode key, not lighting).
@@ -301,10 +322,139 @@ fn hidraw_index(name: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// Builds the whole report from sysfs and `/dev`.
-pub fn report() -> String {
+/// What reading feature report `A1` of one `0xFF5A` node gave.
+#[derive(Debug)]
+pub enum ProbeOutcome {
+    /// The descriptor declares no feature report `A1`: nothing was opened.
+    NoTargetListReport,
+    /// The node name is not `hidraw<N>`: nothing was opened.
+    UnexpectedName,
+    /// Opening `/dev/hidrawN` read-only failed.
+    OpenFailed(io::Error),
+    /// `HIDIOCGFEATURE` failed.
+    ReadFailed(io::Error),
+    /// The bytes the kernel returned, report ID first.
+    Reply(Vec<u8>),
+}
+
+/// Size in bytes of feature report `A1` declared by `summary`, report ID
+/// byte included, or `None` when the descriptor declares no `A1`.
+fn target_list_len(summary: &DescriptorSummary) -> Option<usize> {
+    summary
+        .feature_reports
+        .iter()
+        .find(|&&(id, _)| id == ec_lighting::REPORT_TARGET_LIST)
+        .map(|&(_, size)| (1 + size).clamp(2, PROBE_MAX_LEN))
+}
+
+fn is_hidraw_name(name: &str) -> bool {
+    name.strip_prefix("hidraw")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Opens `/dev/<name>` read-only and issues one `HIDIOCGFEATURE` for `A1`.
+/// Nothing is written to the node.
+fn probe_node(name: &str, summary: &DescriptorSummary) -> ProbeOutcome {
+    let Some(len) = target_list_len(summary) else {
+        return ProbeOutcome::NoTargetListReport;
+    };
+    if !is_hidraw_name(name) {
+        return ProbeOutcome::UnexpectedName;
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(Path::new("/dev").join(name))
+    {
+        Ok(file) => file,
+        Err(e) => return ProbeOutcome::OpenFailed(e),
+    };
+    let mut buffer = vec![0u8; len];
+    buffer[0] = ec_lighting::REPORT_TARGET_LIST;
+    // SAFETY: `buffer` is `len` bytes long and the request encodes `len`, so
+    // the kernel writes at most `len` bytes into it.
+    let ret = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            crate::hardware::hid_rgb::hid_feature_ioctl(0x07, len),
+            buffer.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        return ProbeOutcome::ReadFailed(io::Error::last_os_error());
+    }
+    buffer.truncate((ret as usize).min(len));
+    ProbeOutcome::Reply(buffer)
+}
+
+/// Formats the probe result of one node.
+pub fn format_probe(outcome: &ProbeOutcome, out: &mut String) {
+    let _ = writeln!(out, "  probe (feature report 0xA1, read only):");
+    match outcome {
+        ProbeOutcome::NoTargetListReport => {
+            let _ = writeln!(
+                out,
+                "    not probed: the descriptor declares no feature report 0xA1"
+            );
+        }
+        ProbeOutcome::UnexpectedName => {
+            let _ = writeln!(out, "    not probed: unexpected node name");
+        }
+        ProbeOutcome::OpenFailed(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let _ = writeln!(out, "    not probed: permission denied, run it as root:");
+            let _ = writeln!(out, "    {PROBE_AS_ROOT}");
+        }
+        ProbeOutcome::OpenFailed(e) => {
+            let _ = writeln!(out, "    open failed: {e}");
+        }
+        ProbeOutcome::ReadFailed(e) => {
+            let _ = writeln!(out, "    HIDIOCGFEATURE failed: {e}");
+        }
+        ProbeOutcome::Reply(reply) => {
+            let hex: Vec<String> = reply.iter().map(|b| format!("{b:02x}")).collect();
+            let _ = writeln!(out, "    reply ({} bytes): {}", reply.len(), hex.join(" "));
+            match ec_lighting::parse_target_list(reply) {
+                Ok(targets) => {
+                    let _ = writeln!(out, "    targets: {}", targets.len());
+                    for &target in &targets {
+                        let _ = writeln!(
+                            out,
+                            "      0x{target:02X} {}",
+                            ec_lighting::target_name(target).unwrap_or("(unknown)")
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "    cover logo (0x83): {}",
+                        if targets.contains(&ec_lighting::TARGET_COVER_LOGO) {
+                            "listed"
+                        } else {
+                            "not listed"
+                        }
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "    not a target list: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Builds the whole report from sysfs and `/dev`. With `probe`, also reads
+/// feature report `A1` of each `0xFF5A` node (see [`probe_node`]).
+pub fn report(probe: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Predator Sense lighting diagnostics (read-only)");
+    let _ = writeln!(
+        out,
+        "probe: {}",
+        if probe {
+            "on (reads feature report 0xA1 of 0xFF5A nodes, writes nothing)"
+        } else {
+            "off (sysfs only, no device opened)"
+        }
+    );
     let _ = writeln!(out, "app version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
         out,
@@ -361,20 +511,26 @@ pub fn report() -> String {
             descriptor: fs::read(device.join("report_descriptor")).ok(),
             name,
         };
-        if node
-            .descriptor
-            .as_deref()
-            .is_some_and(|d| parse_report_descriptor(d).has_usage_page(EC_LIGHTING_USAGE_PAGE))
-        {
-            lighting_nodes += 1;
-        }
         format_node(&node, &mut out);
+        let summary = node.descriptor.as_deref().map(parse_report_descriptor);
+        if let Some(summary) = summary.filter(|s| s.has_usage_page(EC_LIGHTING_USAGE_PAGE)) {
+            lighting_nodes += 1;
+            if probe {
+                format_probe(&probe_node(&node.name, &summary), &mut out);
+            }
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "EC lighting controller nodes (usage page 0xFF5A): {lighting_nodes}"
     );
+    if lighting_nodes > 0 && !probe {
+        let _ = writeln!(
+            out,
+            "to read their target list (feature report 0xA1, read only): {PROBE_AS_ROOT}"
+        );
+    }
     out
 }
 
@@ -565,6 +721,91 @@ mod tests {
         let mut out = String::new();
         format_node(&usb, &mut out);
         assert!(out.contains("HID_NAME=Compx 2.4G Receiver"));
+    }
+
+    #[test]
+    fn the_probe_buffer_is_sized_from_the_descriptor() {
+        let summary = parse_report_descriptor(WITH_FF5A);
+        // A1 is 10 bytes plus the report ID.
+        assert_eq!(target_list_len(&summary), Some(11));
+        assert_eq!(
+            target_list_len(&parse_report_descriptor(WITHOUT_FF5A)),
+            None
+        );
+        let huge = DescriptorSummary {
+            feature_reports: vec![(0xA1, 100_000)],
+            ..DescriptorSummary::default()
+        };
+        assert_eq!(target_list_len(&huge), Some(PROBE_MAX_LEN));
+    }
+
+    #[test]
+    fn only_hidraw_node_names_are_probed() {
+        assert!(is_hidraw_name("hidraw0"));
+        assert!(is_hidraw_name("hidraw12"));
+        assert!(!is_hidraw_name("hidraw"));
+        assert!(!is_hidraw_name("hidraw1/../mem"));
+        assert!(!is_hidraw_name("mem"));
+        // No A1 in the descriptor: nothing is opened, whatever the name.
+        let summary = parse_report_descriptor(WITHOUT_FF5A);
+        assert!(matches!(
+            probe_node("hidraw0", &summary),
+            ProbeOutcome::NoTargetListReport
+        ));
+        let summary = parse_report_descriptor(WITH_FF5A);
+        assert!(matches!(
+            probe_node("../mem", &summary),
+            ProbeOutcome::UnexpectedName
+        ));
+    }
+
+    #[test]
+    fn a_target_list_with_the_cover_logo_is_decoded() {
+        let reply = vec![0xA1, 3, 0x65, 0x25, 0x83, 0, 0, 0, 0, 0, 0];
+        let mut out = String::new();
+        format_probe(&ProbeOutcome::Reply(reply), &mut out);
+        assert!(out.contains("reply (11 bytes): a1 03 65 25 83 00"), "{out}");
+        assert!(out.contains("targets: 3"));
+        assert!(out.contains("0x65 ModeKeyLED"));
+        assert!(out.contains("0x25 RearLightbar"));
+        assert!(out.contains("0x83 CoverLogoLED"));
+        assert!(out.contains("cover logo (0x83): listed"));
+    }
+
+    #[test]
+    fn a_target_list_without_the_cover_logo_says_so() {
+        let mut out = String::new();
+        format_probe(&ProbeOutcome::Reply(vec![0xA1, 2, 0x20, 0x99]), &mut out);
+        assert!(out.contains("0x20 Lightbar"));
+        assert!(out.contains("0x99 (unknown)"));
+        assert!(out.contains("cover logo (0x83): not listed"));
+    }
+
+    #[test]
+    fn a_bad_reply_is_shown_raw_and_not_decoded() {
+        let mut out = String::new();
+        format_probe(&ProbeOutcome::Reply(vec![0xA1, 9, 0x83]), &mut out);
+        assert!(out.contains("reply (3 bytes): a1 09 83"));
+        assert!(out.contains("not a target list: reply lists 9 targets"));
+        assert!(!out.contains("cover logo"));
+    }
+
+    #[test]
+    fn permission_denied_says_how_to_run_as_root() {
+        let mut out = String::new();
+        format_probe(
+            &ProbeOutcome::OpenFailed(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &mut out,
+        );
+        assert!(out.contains("permission denied"));
+        assert!(out.contains("sudo /opt/predator-sense/predator-sense --diagnose-lighting --probe"));
+
+        let mut out = String::new();
+        format_probe(
+            &ProbeOutcome::ReadFailed(io::Error::from_raw_os_error(libc::EIO)),
+            &mut out,
+        );
+        assert!(out.contains("HIDIOCGFEATURE failed"));
     }
 
     #[test]

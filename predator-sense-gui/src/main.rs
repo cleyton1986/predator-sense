@@ -129,7 +129,19 @@ fn main() {
             std::process::exit(0);
         }
         Some(hardware::lighting_diagnostics::DIAGNOSE_LIGHTING_ARGUMENT) => {
-            print!("{}", hardware::lighting_diagnostics::report());
+            let probe = match arguments.next().as_deref() {
+                None => false,
+                Some(hardware::lighting_diagnostics::PROBE_ARGUMENT) => true,
+                Some(other) => {
+                    eprintln!(
+                        "predator-sense: unknown option {other:?} after {}, only {} is accepted",
+                        hardware::lighting_diagnostics::DIAGNOSE_LIGHTING_ARGUMENT,
+                        hardware::lighting_diagnostics::PROBE_ARGUMENT
+                    );
+                    std::process::exit(2);
+                }
+            };
+            print!("{}", hardware::lighting_diagnostics::report(probe));
             std::process::exit(0);
         }
         _ => {}
