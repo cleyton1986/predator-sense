@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "predator-sense"
-version = "0.4.6-preview"
+version = "0.4.7"
 dependencies = [
  "dirs",
  "gtk4",
