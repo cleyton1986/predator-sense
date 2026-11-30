@@ -56,7 +56,8 @@ const BACKLIGHT_TIMEOUT: &str = "devices/platform/acer-wmi/backlight_timeout";
 /// `HelperAction::DiscreteGpuMode` and `discrete_gpu_mode` in facer.c.
 const DISCRETE_GPU_MODE: &str = "devices/platform/acer-wmi/discrete_gpu_mode";
 /// The flag facer flips on each press of the physical Predator/Turbo key - see
-/// `HelperAction::TurboStateOff` and `turbo_state_store` in facer.c.
+/// `HelperAction::TurboStateOff`/`TurboStateOn` and `turbo_state_store` in
+/// facer.c.
 const TURBO_STATE: &str = "devices/platform/acer-wmi/turbo_state";
 // Root-only by kernel design (0400) unlike product_name/board_name (0444),
 // hence a dedicated privileged read instead of the unprivileged sysfs path
@@ -1200,9 +1201,13 @@ fn run_with_paths(args: &[String], sysfs: &Path, ec: &Path) -> AppResult {
             write_attr("discrete-gpu-mode", mode, &sysfs.join(DISCRETE_GPU_MODE))
         }
         HelperAction::TurboStateOff => {
-            // Always 0: the driver refuses anything else, so entering Turbo
-            // stays the key's job and cannot be asked for through here.
+            // Always 0: a fixed value, never one taken from the caller.
             write_attr("turbo-state-off", "0", &sysfs.join(TURBO_STATE))
+        }
+        HelperAction::TurboStateOn => {
+            // Always 1, the only other value the driver accepts. It lights the
+            // Turbo LED and marks Turbo on; fan and overclock are not touched.
+            write_attr("turbo-state-on", "1", &sysfs.join(TURBO_STATE))
         }
         HelperAction::BacklightTimeoutRead => {
             let value = read_attr("backlight-timeout", &sysfs.join(BACKLIGHT_TIMEOUT))
@@ -3166,6 +3171,38 @@ mod tests {
 
         assert!(run_with_paths(
             &[HelperAction::TurboStateOff.as_str().into(), "1".into()],
+            fixture.path(),
+            &ec,
+        )
+        .is_err());
+        assert_eq!(read(fixture.path(), TURBO_STATE), "0");
+    }
+
+    #[test]
+    fn turbo_state_on_writes_one_to_the_key_flag() {
+        // Turbo picked in the app while the key's flag is off.
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), TURBO_STATE, "0");
+        let ec = fixture.path().join("unused-ec-device");
+
+        run_with_paths(
+            &[HelperAction::TurboStateOn.as_str().into()],
+            fixture.path(),
+            &ec,
+        )
+        .unwrap();
+
+        assert_eq!(read(fixture.path(), TURBO_STATE), "1");
+    }
+
+    #[test]
+    fn turbo_state_on_takes_no_value() {
+        let fixture = TempDir::new().unwrap();
+        write(fixture.path(), TURBO_STATE, "0");
+        let ec = fixture.path().join("unused-ec-device");
+
+        assert!(run_with_paths(
+            &[HelperAction::TurboStateOn.as_str().into(), "2".into()],
             fixture.path(),
             &ec,
         )
