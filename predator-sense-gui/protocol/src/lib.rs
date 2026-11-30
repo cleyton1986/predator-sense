@@ -487,10 +487,15 @@ pub mod helper {
         /// same reasoning as `ThermalProfile`: the attribute is
         /// world-readable, only the write needs root.
         TurboStateOff,
+        /// Turns on the Turbo LED when Turbo is picked in the app, by writing 1
+        /// to facer's `turbo_state`, as the official app does on that switch.
+        /// No args, so the helper can only ever write the fixed value 1. The
+        /// driver writes the LED and nothing else: no fan, no overclock.
+        TurboStateOn,
     }
 
     impl Action {
-        pub const ALL: [Self; 51] = [
+        pub const ALL: [Self; 52] = [
             Self::ApplyCpuProfile,
             Self::SetGovernor,
             Self::SetEpp,
@@ -542,6 +547,7 @@ pub mod helper {
             Self::GrubSplashApply,
             Self::GrubSplashReset,
             Self::TurboStateOff,
+            Self::TurboStateOn,
         ];
 
         pub fn parse(value: &str) -> Option<Self> {
@@ -597,6 +603,7 @@ pub mod helper {
                 "grub-splash-apply" => Some(Self::GrubSplashApply),
                 "grub-splash-reset" => Some(Self::GrubSplashReset),
                 "turbo-state-off" => Some(Self::TurboStateOff),
+                "turbo-state-on" => Some(Self::TurboStateOn),
                 _ => None,
             }
         }
@@ -654,6 +661,7 @@ pub mod helper {
                 Self::GrubSplashApply => "grub-splash-apply",
                 Self::GrubSplashReset => "grub-splash-reset",
                 Self::TurboStateOff => "turbo-state-off",
+                Self::TurboStateOn => "turbo-state-on",
             }
         }
 
@@ -710,6 +718,7 @@ pub mod helper {
                 Self::GrubSplashApply => 2,
                 Self::GrubSplashReset => 0,
                 Self::TurboStateOff => 0,
+                Self::TurboStateOn => 0,
             }
         }
 
@@ -768,6 +777,7 @@ pub mod helper {
                 Self::GrubSplashApply => "grub-splash-apply EXT BASE64",
                 Self::GrubSplashReset => "grub-splash-reset",
                 Self::TurboStateOff => "turbo-state-off",
+                Self::TurboStateOn => "turbo-state-on",
             }
         }
     }

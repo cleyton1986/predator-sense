@@ -427,6 +427,14 @@ static int force_caps = -1;
 static bool ec_raw_mode;
 static bool has_type_aa;
 static int turbo_state = 0;
+/*
+ * Serialises turbo_state and the LED/fan/overclock writes that go with it
+ * between the key (WMI notify), the sysfs attribute and the seed at
+ * probe/resume, so a key press and a write from Predator Sense cannot
+ * interleave and leave the flag disagreeing with the LED. All callers run
+ * in process context.
+ */
+static DEFINE_MUTEX(turbo_lock);
 static u16 commun_func_bitmap;
 static u8 commun_fn_key_number;
 static u8 macro_key_state = 0;
@@ -3890,26 +3898,45 @@ static ssize_t turbo_state_show(struct device *dev, struct device_attribute *att
 }
 
 /*
- * Writing 0 leaves the key's Turbo. Nothing else ever cleared turbo_state:
- * when Turbo was entered with the key and left by picking another mode in
- * Predator Sense, it stayed 1, so the next key press took the "off" branch of
- * acer_toggle_turbo() and the user had to press twice to get Turbo back.
+ * Writing 0 leaves Turbo and writing 1 enters it, for Predator Sense switching
+ * modes. Only the key used to change turbo_state, so Turbo picked in the app
+ * left the Turbo LED dark, and Turbo entered with the key and left in the app
+ * kept the flag at 1, so the next key press switched Turbo off.
  *
- * Only 0 is accepted. Entering Turbo stays the key's job, and a write while
- * already 0 changes nothing. The LED and the overclock are put back exactly as
- * the key's "off" branch does; the fan is not, because userspace has already
- * applied the fan plan of the mode it is switching to, and a WMI fan write
- * here would undo it behind its back.
+ * Writing 1 lights the LED and sets the flag, nothing else. It is what the
+ * official app does when Turbo is picked there (SetGamingLEDBehavior 0x10001
+ * in OverclockPage_OCButton). The fan is not touched, because userspace has
+ * already applied the fan plan of the mode it switches to, and a WMI fan write
+ * here would undo it behind its back. Neither is the overclock: the official
+ * app never raises it on that switch either, the CPU/GPU overclock levels
+ * (misc settings 7 and 5) being the user's own choice on its overclock page.
+ * Its extra misc setting 1 write is left out too: what it does is unknown,
+ * and the key, which lights the same LED, never sends it.
+ *
+ * Refused with -EOPNOTSUPP on a model without the Turbo LED, so other models
+ * behave as before.
+ *
+ * Writing 0 puts the LED and the overclock back as the key's "off" branch
+ * does, the fan again excepted. A write that matches the current state changes
+ * nothing, so the key keeps toggling from the state it finds.
  */
 static ssize_t turbo_state_store(struct device *dev, struct device_attribute *attr,
 				 const char *buf, size_t count)
 {
 	u8 value;
 
-	if (kstrtou8(buf, 0, &value) || value != 0)
+	if (kstrtou8(buf, 0, &value) || value > 1)
 		return -EINVAL;
+	/* No Turbo LED here: nothing to light, and the flag is left alone. */
+	if (value && !has_cap(ACER_CAP_TURBO_LED))
+		return -EOPNOTSUPP;
 
-	if (turbo_state) {
+	mutex_lock(&turbo_lock);
+	if (value && !turbo_state) {
+		turbo_state = 1;
+		/* Turn on turbo led */
+		WMID_gaming_set_u64(0x10001, ACER_CAP_TURBO_LED);
+	} else if (!value && turbo_state) {
 		turbo_state = 0;
 		/* Turn off turbo led */
 		WMID_gaming_set_u64(0x1, ACER_CAP_TURBO_LED);
@@ -3918,6 +3945,7 @@ static ssize_t turbo_state_store(struct device *dev, struct device_attribute *at
 		WMID_gaming_set_u64(0x5, ACER_CAP_TURBO_OC);
 		WMID_gaming_set_u64(0x7, ACER_CAP_TURBO_OC);
 	}
+	mutex_unlock(&turbo_lock);
 
 	return count;
 }
@@ -4316,6 +4344,7 @@ static DEVICE_ATTR_RW(discrete_gpu_mode);
 
 static void acer_toggle_turbo(void)
 {
+	mutex_lock(&turbo_lock);
 	if (turbo_state) {
 		turbo_state = 0;
 		/* Turn off turbo led */
@@ -4339,6 +4368,7 @@ static void acer_toggle_turbo(void)
 		WMID_gaming_set_u64(0x205, ACER_CAP_TURBO_OC);
 		WMID_gaming_set_u64(0x207, ACER_CAP_TURBO_OC);
 	}
+	mutex_unlock(&turbo_lock);
 }
 
 /*
@@ -4355,11 +4385,11 @@ static void acer_sync_turbo_state(void)
 
 	if (!has_cap(ACER_CAP_TURBO_LED))
 		return;
-	if (ACPI_FAILURE(WMID_gaming_get_u64(&value, ACER_CAP_TURBO_LED)))
-		return;
-	if (value & 0xFF)
-		return;
-	turbo_state = ((value >> 8) & 0x3) == 1;
+	mutex_lock(&turbo_lock);
+	if (ACPI_SUCCESS(WMID_gaming_get_u64(&value, ACER_CAP_TURBO_LED)) &&
+	    !(value & 0xFF))
+		turbo_state = ((value >> 8) & 0x3) == 1;
+	mutex_unlock(&turbo_lock);
 }
 
 #if RTLNX_VER_MIN(6, 14, 0)
