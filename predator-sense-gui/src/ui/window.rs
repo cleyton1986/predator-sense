@@ -1327,9 +1327,27 @@ fn build_main_ui(app: &adw::Application, window: &gtk::ApplicationWindow) {
             // active (Max for Turbo by default, unless the user rebinds it)
             // and applies it, so this only needs to pick the profile.
             if now {
-                // A real press: any clear of ours the watcher never saw as
-                // 1->0 must not swallow the release that follows.
+                // Any clear of ours the watcher never saw as 1->0 must not
+                // swallow the release that follows.
                 profile::forget_app_left_key_turbo();
+            } else {
+                // Likewise for a raise of ours never seen as 0->1.
+                profile::forget_app_entered_key_turbo();
+            }
+            let app_entered = if now {
+                profile::take_app_entered_key_turbo()
+            } else {
+                None
+            };
+            if let Some(left) = app_entered {
+                // Not the key: the app raised the flag because the user
+                // picked Turbo there. Turbo is already being applied; only
+                // remember the mode it left, for the key to go back to.
+                before_turbo.set(left);
+                crate::hardware::applog::info(
+                    "Turbo key: flag raised by a mode switch to Turbo in the app, nothing forced",
+                );
+            } else if now {
                 // Snapshot whichever profile is coherently active right now,
                 // before overwriting it - None (no single coherent profile
                 // to snapshot) is handled the same way GameSync already

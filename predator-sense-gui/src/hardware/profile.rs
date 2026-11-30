@@ -187,6 +187,88 @@ pub fn forget_app_left_key_turbo() {
     APP_LEFT_KEY_TURBO.store(false, Ordering::SeqCst);
 }
 
+/// How long a raise of the Turbo flag by [`enter_key_turbo`] stays the
+/// watcher's to claim. The watcher polls every 2 s; a note it never saw as a
+/// 0->1 (the key undid it first, or the watcher's first read already found 1)
+/// must not later pass a real key press off as the app's.
+const APP_ENTERED_KEY_TURBO_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Set while this app raises the key's flag itself (see [`enter_key_turbo`]):
+/// when, and the mode it left for Turbo. Lets the Turbo key watcher tell that
+/// 0->1 apart from a key press, and put that mode back if the key then leaves
+/// Turbo.
+static APP_ENTERED_KEY_TURBO: Mutex<Option<(std::time::Instant, Option<PowerProfile>)>> =
+    Mutex::new(None);
+
+/// Raised once the driver refused to raise the flag (an older facer.ko that
+/// only accepts 0, or a model without the Turbo LED), so this session stops
+/// asking.
+static KEY_TURBO_ON_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a switch to `profile` has to raise the Turbo key's flag: only when
+/// it enters Turbo and the flag is off. `key_state` is
+/// [`get_turbo_button_state`]; `None` (no such attribute) never writes.
+pub(crate) fn enters_key_turbo(profile: PowerProfile, key_state: Option<bool>) -> bool {
+    profile == PowerProfile::Turbo && key_state == Some(false)
+}
+
+/// Raises the Turbo key's flag when a switch enters Turbo, which lights the
+/// Turbo LED.
+///
+/// Only the key used to light it, so Turbo picked in the app left the LED
+/// dark, unlike the official app, which lights it on that switch. It also
+/// keeps the key in step: its next press leaves Turbo instead of entering it
+/// again. `before` is the mode being left, for the watcher to put back if the
+/// key is what leaves Turbo. Best-effort, like [`leave_key_turbo`].
+fn enter_key_turbo(profile: PowerProfile, before: Option<PowerProfile>) {
+    if KEY_TURBO_ON_UNSUPPORTED.load(Ordering::SeqCst)
+        || !enters_key_turbo(profile, get_turbo_button_state())
+    {
+        return;
+    }
+    let before = before.filter(|p| *p != PowerProfile::Turbo);
+    // Noted before the write, so the watcher can never see the 1 first.
+    *APP_ENTERED_KEY_TURBO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), before));
+    match crate::hardware::helper::execute(HelperAction::TurboStateOn, &[]) {
+        Ok(()) => crate::hardware::applog::info("Turbo key: Turbo picked in the app, LED on"),
+        Err(e) => {
+            *APP_ENTERED_KEY_TURBO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            KEY_TURBO_ON_UNSUPPORTED.store(true, Ordering::SeqCst);
+            crate::hardware::applog::info(&format!(
+                "Turbo key: LED not turned on for Turbo picked in the app, not asked again this session: {e}"
+            ));
+        }
+    }
+}
+
+/// For the Turbo key watcher, on a 0->1: `Some` when it was this app raising
+/// the flag in [`enter_key_turbo`] rather than a key press, carrying the mode
+/// left for Turbo. Reading it consumes it.
+pub fn take_app_entered_key_turbo() -> Option<Option<PowerProfile>> {
+    take_app_entered_key_turbo_at(std::time::Instant::now())
+}
+
+fn take_app_entered_key_turbo_at(now: std::time::Instant) -> Option<Option<PowerProfile>> {
+    let note = APP_ENTERED_KEY_TURBO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
+    let (at, before) = note;
+    (now.saturating_duration_since(at) <= APP_ENTERED_KEY_TURBO_TTL).then_some(before)
+}
+
+/// For the Turbo key watcher, on any 1->0: a raise the watcher never saw as
+/// 0->1 must not pass the next real press off as the app's.
+pub fn forget_app_entered_key_turbo() {
+    *APP_ENTERED_KEY_TURBO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PowerProfile {
     Quiet,
@@ -1422,8 +1504,13 @@ fn apply_profile(profile: PowerProfile, write: ModeWrite) -> Result<(), String> 
     let _forget = ForgetCpuReading;
 
     // Leaving Turbo from the app leaves the key's Turbo too, so the next key
-    // press turns Turbo on again instead of off.
+    // press turns Turbo on again instead of off. Entering it lights the Turbo
+    // LED and puts the key in step the other way round. The mode being left is
+    // read first, before anything here writes.
     leave_key_turbo(profile);
+    if profile == PowerProfile::Turbo {
+        enter_key_turbo(profile, coherent_profile());
+    }
 
     // First, before this function writes anything of its own.
     //
@@ -1636,6 +1723,53 @@ mod tests {
         for key in [Some(true), Some(false), None] {
             assert!(!leaves_key_turbo(PowerProfile::Turbo, key), "{key:?}");
         }
+    }
+
+    #[test]
+    fn entering_turbo_raises_the_key_flag_only_when_it_is_off() {
+        assert!(enters_key_turbo(PowerProfile::Turbo, Some(false)));
+        // Already on (the key did it): nothing to write.
+        assert!(!enters_key_turbo(PowerProfile::Turbo, Some(true)));
+        // No attribute on this kernel module or model.
+        assert!(!enters_key_turbo(PowerProfile::Turbo, None));
+        for profile in [
+            PowerProfile::Quiet,
+            PowerProfile::Balanced,
+            PowerProfile::Performance,
+            PowerProfile::Eco,
+        ] {
+            for key in [Some(true), Some(false), None] {
+                assert!(!enters_key_turbo(profile, key), "{profile:?} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_watcher_sees_an_app_raise_once_with_the_mode_it_left() {
+        let now = std::time::Instant::now();
+        *APP_ENTERED_KEY_TURBO.lock().unwrap() = Some((now, Some(PowerProfile::Quiet)));
+        assert_eq!(
+            take_app_entered_key_turbo_at(now),
+            Some(Some(PowerProfile::Quiet)),
+            "the 0->1 the app caused"
+        );
+        assert_eq!(
+            take_app_entered_key_turbo_at(now),
+            None,
+            "a later press is real"
+        );
+
+        // A raise the watcher never saw as 0->1 is dropped on the next 1->0.
+        *APP_ENTERED_KEY_TURBO.lock().unwrap() = Some((now, None));
+        forget_app_entered_key_turbo();
+        assert_eq!(take_app_entered_key_turbo_at(now), None);
+
+        // Nor does a stale one pass a real press off as the app's.
+        *APP_ENTERED_KEY_TURBO.lock().unwrap() = Some((now, None));
+        assert_eq!(
+            take_app_entered_key_turbo_at(now + APP_ENTERED_KEY_TURBO_TTL * 2),
+            None
+        );
     }
 
     #[test]
