@@ -2255,7 +2255,8 @@ fn find_darfon_ring() -> Option<PathBuf> {
 /// One strip setting on the wire: the reports of [`darfon::strip_command`],
 /// each behind the report ID the kernel wants, spaced as the keyboard's
 /// sequences are. Cost per replay: twelve 9-byte feature reports and eleven
-/// 15 ms gaps, so about 0.17 s.
+/// 15 ms gaps for a watched effect, four and three for one taken from the
+/// class's table - so 0.05-0.17 s.
 fn send_strip_frames(
     node: &Path,
     effect: darfon::StripEffect,

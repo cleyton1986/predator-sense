@@ -338,10 +338,12 @@ pub fn transport() -> Option<Transport> {
     None
 }
 
-/// The bar's modes as this transport spells them. The USB strip has its own
-/// effect numbering (the official app's `SupportedEffect`), so a mode with no
-/// entry in [`strip_effect_for`] is not offered at all rather than sent as a
-/// frame the strip would store and ignore.
+/// The bar's modes as this transport spells them. The USB strip numbers its
+/// effects per controller class - the rear ring's `SNAKE` is `0x57` where the
+/// lid logo's is `0x03`, and the ring registers no `WAVE`, `NEON` or `RAINBOW`
+/// at all (`darfon::RING_EFFECTS`) - so a mode with no entry in
+/// [`LightBarMode::strip_effect`] is not offered here at all, rather than sent
+/// as a frame the strip stores, echoes back and renders as something else.
 impl LightBarMode {
     /// The strip's effect for this mode, or `None` where this grammar has no
     /// such effect.
@@ -350,23 +352,27 @@ impl LightBarMode {
         Some(match self {
             Self::Static => StripEffect::Static,
             Self::Breathing => StripEffect::Breathing,
-            Self::Wave => StripEffect::Wave,
+            // The ring's only wave: its class registers `ROWWAVE`, and `WAVE`
+            // (`0x04`) belongs to the logo and keyboard classes.
+            Self::Wave => StripEffect::RowWave,
             Self::Snake => StripEffect::Snake,
             Self::Ripple => StripEffect::Ripple,
-            Self::Neon => StripEffect::Neon,
-            Self::Rainbow => StripEffect::Rainbow,
-            Self::Lightning => StripEffect::Lightning,
-            Self::Stack => StripEffect::Stack,
-            Self::MotionPoint => StripEffect::MotionPoint,
-            Self::SnakeRainbow => StripEffect::SnakeRainbow,
-            Self::ZoomIn => StripEffect::ZoomIn,
             Self::Off => StripEffect::Off,
-            // No spelling in the strip's numbering: the WMI bar's `Scanner`
-            // id 0x06 is a different firmware's table - 0x06 there is
-            // `RAIN_DROP`, which is not this app's Scanner. Same for Strobe.
-            // Neither is offered on this page rather than sent as a frame the
-            // strip would store and ignore.
-            Self::Strobe | Self::Scanner => return None,
+            // Registered by other classes only, or by no class in the driver:
+            // the WMI bar's `Scanner` id 0x06 is a different firmware's table
+            // (0x06 there is `RAIN_DROP`, which is not this app's Scanner), and
+            // `Neon`/`Rainbow`/`Lightning`/`Stack`/`MotionPoint`/`ZoomIn`/
+            // `SnakeRainbow` come from the app's scenario enum, not from this
+            // chip. None of them is offered on this page.
+            Self::Neon
+            | Self::Rainbow
+            | Self::Lightning
+            | Self::Stack
+            | Self::MotionPoint
+            | Self::SnakeRainbow
+            | Self::ZoomIn
+            | Self::Strobe
+            | Self::Scanner => return None,
         })
     }
 }
@@ -413,11 +419,14 @@ fn no_bar_error() -> String {
     }
 }
 
-/// The USB strip's turn. Cost per apply, against one 16-byte WMI write:
-/// twelve 9-byte feature reports - four per zone, three zones - and the
-/// 15 ms gap the controller needs between them, so about 0.17 s. That is why
-/// this path takes the same single call per state the other two do, and why
-/// nothing here retries a frame the device did not refuse.
+/// The USB strip's turn. Cost per apply, against one 16-byte WMI write: twelve
+/// 9-byte feature reports - four per zone, three zones - for the two watched
+/// effects, four for an effect taken from the class's table, and the 15 ms gap
+/// between them, so 0.06-0.17 s. The gap matches the vendor driver's own
+/// pacing: its ring setter adds `0x249f0` 100 ns ticks (15 ms) between
+/// consecutive reports at `0x180002c5d`. That is why this path takes the same
+/// single call per state the other two do, and why nothing here retries a frame
+/// the device did not refuse.
 ///
 /// `speed` has no field in this grammar: the strip's effect report carries
 /// zone, brightness and effect only, so the bar's speed control does nothing
@@ -460,8 +469,9 @@ fn write_wmi(state: &LightBarState) -> Result<(), String> {
 fn on_wire(state: &LightBarState, transport: Transport) -> LightBarState {
     if state.mode == LightBarMode::Off {
         if transport == Transport::UsbStrip {
-            // The strip's numbering has a real Off (`MAG_OFF`), so it gets
-            // that rather than Static at zero brightness. Zero brightness is
+            // The strip's numbering has a real Off (byte `0x40`, the app
+            // bundle's `MAG_OFF`), so it gets that rather than Static at zero
+            // brightness. Zero brightness is
             // still carried with it: that is the frame measured to hold the
             // strip dark, and the device stores the brightness alongside the
             // effect.
@@ -512,9 +522,11 @@ pub fn apply(state: &LightBarState, wake: bool) -> Result<(), String> {
 /// `Lights::other_bar` already carries that meaning for the PH16-72's and
 /// PH18-72's bar: the page names those effects and previews them
 /// approximately instead of simulating the PH16-71's look. The USB strip is in
-/// the same position for a different reason - all thirteen effect ids are
-/// attested as accepted and echoed by the device, but only `Static` and `Off`
-/// have been watched as light - so it gets the same treatment rather than a
+/// the same position for a different reason - every frame it sends is attested
+/// as accepted and echoed by the device, but of the effects the page offers
+/// only `Static` and `Off` have been watched as light; `Breathing`, `Wave` and
+/// `Snake` carry the ids the vendor's own class registers for those names and
+/// have not been seen moving yet. So it gets the same treatment rather than a
 /// PH16-71 simulation of an animation nobody has seen.
 pub fn effects_are_unseen(transport: Option<Transport>) -> bool {
     match transport {
@@ -526,18 +538,32 @@ pub fn effects_are_unseen(transport: Option<Transport>) -> bool {
 
 /// The modes the USB strip offers, in display order (Off last).
 ///
-/// Only the two that have been watched as light on a PH18-73. The device
-/// accepts and stores the others - `strip_effect` carries the whole scenario
-/// table, and 39 of 39 zone/effect frames came back echoed byte-for-byte -
-/// but acceptance is not appearance, and that machine's vendor software
-/// advertises a different vocabulary for this light altogether: four
-/// dynamic effects (`Dazzling`, `Firework`, `Garden`, `RowWave`) over 36
-/// lamps, driven with an `fps` from a per-lamp layer rather than by the
-/// effect report here (`PH18-73-FINDINGS.md`). Until someone with the
-/// hardware says which of those codes moves what, this page offers two
-/// buttons that both work rather than thirteen that might.
+/// This is the intersection of the app's mode vocabulary with what the
+/// device's own controller class registers: the ring's class lists `STATIC`,
+/// `BREATHING`, `SNAKE`, `RIPPLE`, `ROWWAVE`, `RAINDROP`, `FIREBALL`,
+/// `RACING`, `PINGPONG`, `SWIPING`, `SPROUTING`, `DISCO`, `DAZZLING` and `OFF`
+/// (`darfon::RING_EFFECTS`), and the app has a translated label for five of
+/// those names. A mode registered by the *logo* or *keyboard* class only -
+/// `WAVE`, `NEON` - is not offered, because the rear chip's table has no such
+/// id, and sending one writes a frame the device stores and echoes back while
+/// showing something else.
+///
+/// Of the five, `Static` and `Off` are the two bytes watched as light on a
+/// PH18-73; `Breathing`, `Wave` and `Snake` carry the driver's ids and have
+/// not been watched moving yet, which is what [`effects_are_unseen`] tells the
+/// page to say. The ring also has a per-lamp layer - the vendor's `fps`
+/// animations, over an output report rather than the feature report written
+/// here - and that layout is recovered only as far as "64 bytes, four per
+/// lamp" (`PH18-73-FINDINGS.md` §13); it is not implemented, because a frame
+/// this code cannot attest and nobody has watched is not a feature.
 fn strip_modes() -> Vec<LightBarMode> {
-    vec![LightBarMode::Static, LightBarMode::Off]
+    let mut modes: Vec<LightBarMode> = LightBarMode::ALL
+        .into_iter()
+        .chain(LightBarMode::EXTENDED)
+        .filter(|mode| *mode != LightBarMode::Off && mode.strip_effect().is_some())
+        .collect();
+    modes.push(LightBarMode::Off);
+    modes
 }
 
 /// The state a blank writes.
@@ -908,8 +934,10 @@ mod tests {
         assert_eq!(LightBarMode::Snake.icon_name(), "lighting-scanner-symbolic");
     }
 
-    // The USB strip of a PH18-73: a second bar transport, with the official
-    // app's own effect numbering. Measured on that chassis on 2026-12-04.
+    // The USB strip of a PH18-73: a second bar transport, whose effects are
+    // numbered per controller class rather than by the app's scenario enum.
+    // Measured on that chassis on 2026-12-04, and transcribed from
+    // `DarfonUSBController.dll` the same day.
 
     #[test]
     fn the_strip_has_a_real_off_so_it_is_not_rewritten_as_static() {
@@ -955,23 +983,48 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_page_offers_only_what_has_been_seen_as_light() {
+    fn the_strip_page_offers_the_effects_the_ring_class_registers() {
         let modes = strip_modes();
-        assert_eq!(modes, vec![LightBarMode::Static, LightBarMode::Off]);
+        assert_eq!(
+            modes,
+            vec![
+                LightBarMode::Static,
+                LightBarMode::Breathing,
+                LightBarMode::Wave,
+                LightBarMode::Ripple,
+                LightBarMode::Snake,
+                LightBarMode::Off,
+            ]
+        );
         assert_eq!(modes.last(), Some(&LightBarMode::Off), "Off stays last");
-        // Everything else stays available to map, but is not offered: the
-        // vendor's own inventory of this light names four dynamic effects,
-        // and none of them has been watched on hardware yet.
-        for unwatched in [
-            LightBarMode::Wave,
-            LightBarMode::Breathing,
-            LightBarMode::Snake,
+        // Every offered mode has an id in the rear device's own table, and
+        // nothing outside that table is offered: `Neon`, `Rainbow`, `Stack`
+        // and the rest are the app's other transports' vocabulary, not this
+        // chip's.
+        for mode in &modes {
+            let effect = mode.strip_effect().expect("offered means mappable");
+            if effect.provenance() == predator_sense_protocol::darfon::EffectProvenance::RingClass {
+                assert!(
+                    predator_sense_protocol::darfon::ring_effect_id(effect.vendor_name())
+                        == Some(effect.wire_id()),
+                    "{mode:?} would send an id the ring does not register"
+                );
+            }
+        }
+        for absent in [
+            LightBarMode::Neon,
+            LightBarMode::Rainbow,
+            LightBarMode::Lightning,
+            LightBarMode::Stack,
+            LightBarMode::MotionPoint,
+            LightBarMode::ZoomIn,
+            LightBarMode::SnakeRainbow,
             LightBarMode::Strobe,
             LightBarMode::Scanner,
         ] {
-            assert!(!modes.contains(&unwatched), "{unwatched:?} is not confirmed here");
+            assert!(!modes.contains(&absent), "{absent:?} is not this chip's effect");
+            assert!(absent.strip_effect().is_none(), "{absent:?} must not map");
         }
-        assert!(LightBarMode::Wave.strip_effect().is_some(), "mappable, just not offered");
     }
 
     #[test]
@@ -984,11 +1037,20 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_effect_ids_are_the_official_apps_numbering() {
-        // The two that were watched on the machine, and therefore the two a
-        // regression here would silently break.
+    fn the_strip_sends_the_watched_bytes_for_static_and_off() {
+        // The two bytes watched as light on the machine, and therefore the two
+        // a regression here would silently break: rewriting them to the
+        // driver's own `STATIC`/`OFF` is defensible on provenance and has
+        // never been seen to light anything.
         assert_eq!(LightBarMode::Static.strip_effect().unwrap().wire_id(), 0x00);
         assert_eq!(LightBarMode::Off.strip_effect().unwrap().wire_id(), 0x40);
+        // The dynamic three carry the rear class's ids: `SNAKE` is 0x57 here
+        // and 0x03 on the logo class, so a code copied from another table is a
+        // frame the strip stores and renders as something else.
+        assert_eq!(LightBarMode::Snake.strip_effect().unwrap().wire_id(), 0x57);
+        assert_eq!(LightBarMode::Wave.strip_effect().unwrap().wire_id(), 0x5D);
+        assert_eq!(LightBarMode::Ripple.strip_effect().unwrap().wire_id(), 0x58);
+        assert_eq!(LightBarMode::Breathing.strip_effect().unwrap().wire_id(), 0x02);
     }
 
     #[test]

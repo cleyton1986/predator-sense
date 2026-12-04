@@ -169,7 +169,7 @@ builds (`B1…`, `08 02…`, `14 …` colour, `08 00 …` effect) is accepted
 (`rc=9`) by the logo's vendor interface, so fixing the interface choice is what
 makes the existing logo path work on this chassis rather than a new protocol.
 
-## 5. The effect numbering is the app's own `SupportedEffect`
+## 5. Three numberings for one light, and which byte was watched
 
 The two codes that visibly changed the strip - `0x00` (single colour) and
 `0x40` (stopped) - match the effect enum in the 5.1.532 Electron bundle:
@@ -187,10 +187,15 @@ MAG_SNAKE=68  MAG_NEON=69  MAG_SPOT=70 …
 
 This is *not* the WMI light bar's numbering (`hardware::light_bar`'s
 `0x00..0x0D` with `0xFF` for solid), which is a different firmware's table:
-`0x06` means `RAIN_DROP` here and Scanner there. Two consequences in the code:
-the strip's modes go through `darfon::StripEffect`, and the app's `Strobe` and
-`Scanner` are **not offered** on a strip chassis at all, because this
-numbering has no spelling for them.
+`0x06` means `RAIN_DROP` here and Scanner there. It is also not the numbering
+the device's own driver class uses — §11's table has `SNAKE = 0x57` for this
+chip against the `3` here, and no `WAVE`/`NEON`/`RAINBOW` at all — and §13
+shows which of the two the driver puts on the wire. Two consequences in the
+code: the strip's modes go through `darfon::StripEffect`, which records for
+every byte whether it was watched on this machine or transcribed from the
+class, and a mode with no entry in that class's table (`Strobe`, `Scanner`,
+`Neon`, `Rainbow`, `Stack`, `ZoomIn`, `MotionPoint`, `SnakeRainbow`,
+`Lightning`) is **not offered** on a strip chassis at all.
 
 The `MAG_*` half of the same enum is what `magic_rgb::KeyboardEffect` already
 sends for the keyboard (`0x40..0x51`) - an independent confirmation that the
@@ -199,8 +204,13 @@ numbering in that module was read correctly.
 ## 6. What the patch does
 
 1. **`protocol/src/darfon.rs`** (new): the two product classes, the vendor
-   usage page `0xFF01`, the three frame builders, the effect numbering, the
-   zone sequence and the read-back comparison. In `protocol` rather than the
+   usage page `0xFF01`, the effect numbering with its two provenances (the two
+   bytes watched on the machine, and the ids the ring's own controller class
+   registers — `darfon::RING_EFFECTS`, §11), and the frame builders for both
+   sources: the watched zone / brightness / colour / effect sequence, and the
+   driver's own effect frame with the checksum law it computes by (§12, §13).
+   `strip_command` picks between the two by provenance, so an id is always
+   carried in the frame shape its source sends. In `protocol` rather than the
    GUI because the hotkey service has to send the same bytes at login and on
    resume and cannot reach the GUI crate.
 2. **`magic_rgb`**: `DeviceKind::Ring` as a third device; the vendor-interface
@@ -212,8 +222,13 @@ numbering in that module was read correctly.
    node check. The Light bar page reaches the strip on a chassis with no
    `/dev/acer-gkbbl-0` at all. `Off` on the strip is its own `MAG_OFF` frame
    rather than Static-at-zero, which is the WMI firmware's trick and does not
-   stop an animation here. And because only two of its thirteen effects have
-   been watched as light, the strip joins the PH16-72/PH18-72 case of
+   stop an animation here. The page offers the five effects this chip's class
+   registers a name for (`§11`: Static, Breathing, Wave→`ROWWAVE`, Ripple,
+   Snake) plus Off, and refuses to offer the app's other bar modes at all —
+   `NEON`, `RAINBOW`, `STACK`, `ZOOM_IN` and friends are not in the ring's
+   table, so sending one would store a frame the device echoes back and renders
+   as something else. Because three of the five carry the driver's ids rather
+   than a watched byte, the strip joins the PH16-72/PH18-72 case of
    `Lights::other_bar`: the page names the effects and previews them
    approximately, rather than simulating a PH16-71 bar.
 4. **`hotkey`**: the strip is replayed from the app's config record at login
@@ -264,6 +279,14 @@ Measured enough to know what is missing, not implemented:
   index rather than a third one. Needs the DLL's index handling read, not
   guessed.
 - **`interactive` / `DynamicLighting`**: the app's audio/screen-driven modes.
+- **The per-lamp layer.** The vendor's animated modes (`Dazzling`, `Firework`,
+  `Garden`, `RowWave` at `fps` over `lamp_count: 36`) do not ride the 8-byte
+  feature report this branch writes; they ride the interface's **64-byte output
+  report**. §13 records how far that layout is recovered — a `00 41 01` header
+  and four bytes per lamp — and how far it is not (which of the four bytes is
+  what). Not implemented here on purpose: the cover logo does not echo an
+  output report, so a frame built from that partial layout could not be
+  attested, only watched for, and the machine's ring already moves without it.
 - **Speed.** The strip's effect report carries zone, brightness and effect
   only; there is no speed field in the frames measured here. The Light bar
   page's speed control therefore does nothing on this chassis. Left visible
@@ -432,52 +455,86 @@ neither the app bundle nor the profile file gives:
   `0x18000b050`), so the ring's class is reached by a discriminator other
   than the product id - most plausibly the interface or report descriptor,
   which this pass did not pin down.
-- **Transports split by purpose.** The class calls `hid_send_feature_report`
+- **Transports split by purpose.** The classes call `hid_send_feature_report`
   (34 call sites through the hidapi import at `0x180011200`) for mode and
   colour, and `hid_write` (6 sites at `0x180011210`) with a length of
   **65 bytes** - the interface's 64-byte output report. The animation the
   vendor service applies with `fps` rides the output report, not the feature
-  report this branch writes.
+  report this branch writes. Of those six sites, four sit one per class in
+  functions at `0x180001010`, `0x1800011e0`, `0x1800013c0` and `0x180001590`
+  (reached through the vtable, so they have no direct `call` edge), and two in
+  the shared copier `0x180001930`, whose only direct caller is in the logo
+  class. §13 is what that split yielded about the payload.
 
-The class also registers its effects as (name, code, flags) triples. Read out
-of that registration code - first dword is the effect id, second the flags
-word:
+Each class registers its own effects as (name, id, flags) records: a name
+string loaded rip-relative from `.rdata`, then the record's first dword as the
+id and the dword next to it as flags. The first pass at this read them out of
+one window that blended the light bar's code with the ring's, which is how it
+ended up claiming one column for both. Re-run per class window (`0x180007000`
+keyboard, `0x180009000` logo, `0x18000b000` light bar, `0x18000c000` ring),
+with the record offsets normalised, the four tables are:
 
-| effect | logo class (`a01a` family) | light bar + ring class (`a21a` family) |
-|---|---|---|
-| OFF | `0x10`, 0x64 | `0x10`, 0x64 |
-| STATIC | `0x01`, 0xd1 | `0x01`, 0xd1 |
-| BREATHING | `0x02`, 0xd1 | `0x02`, 0xd1 |
-| SNAKE | `0x03`, 0xd3 | `0x57`, 0xd3 |
-| WAVE | `0x04`, 0x97 | — |
-| NEON | `0x05`, 0x91 | — |
-| SWIPING | `0x07`, 0xd7 | `0x61`, 0xd7 |
-| DAZZLING | — | `0x0a`, 0xd7 |
-| RIPPLE | — | `0x58`, 0xd7 |
-| RAINDROP | — | `0x59`, 0xd7 |
-| FIREBALL | — | `0x5b`, 0xd7 |
-| ROWWAVE | — | `0x5d`, 0xd7 |
-| RACING | — | `0x5e`, 0xd7 |
-| PINGPONG | — | `0x5f`, 0xd7 |
-| SPROUTING | — | `0x62`, 0xd7 |
-| DISCO | — | `0x63`, 0xd7 |
+| effect | id, flags — **ring** `a21a` | light bar `a20a` | logo `a01a` | keyboard `867b` |
+|---|---|---|---|---|
+| STATIC | `0x01`, d1 | `0x01`, d1 | `0x01`, d1 | `0x01`, 51 |
+| BREATHING | `0x02`, d1 | `0x02`, d1 | `0x02`, d1 | `0x02`, 51 |
+| SNAKE | `0x57`, d3 | `0x57`, d3 | `0x03`, d3 | `0x03`, 51 |
+| WAVE | — | — | `0x04`, 97 | `0x04`, 1f |
+| NEON | — | — | `0x05`, 91 | `0x05`, 11 |
+| SWIPING | `0x61`, d7 | `0x61`, d7 | `0x07`, d7 | — |
+| DAZZLING | `0x0a`, d7 | — | — | — |
+| LIGHTNING | — | — | — | `0x12`, 51 |
+| OFF | `0x10`, 01 | `0x10`, 01 | `0x10`, 01 | `0x10`, 01 |
+| OPMODE | `0x22`, 51 | — | `0x22`, 51 | — |
+| SPOT | — | — | — | `0x25`, 51 |
+| STAR | — | — | — | `0x26`, … |
+| SNOW | — | — | `0x28`, 51 | — |
+| HEARTBEAT | — | — | `0x29`, 51 | — |
+| RIPPLE | `0x58`, d7 | `0x58`, d7 | — | `0x58`, 51 |
+| RAINDROP | `0x59`, d7 | `0x59`, d7 | — | `0x59`, 51 |
+| FIREBALL | `0x5b`, d7 | `0x5b`, d7 | `0x5b`, 51 | — |
+| ROWWAVE | `0x5d`, d7 | `0x5d`, d7 | — | — |
+| RACING | `0x5e`, d7 | `0x5e`, d7 | — | — |
+| PINGPONG | `0x5f`, d7 | `0x5f`, d7 | — | — |
+| SPROUTING | `0x62`, d7 | — | — | — |
+| DISCO | `0x63`, d7 | — | — | — |
+| LightShow | `0xee`, d7 | — | `0xee`, d7 | — |
+| Direct | `0xff`, 30 | `0xff`, 30 | `0xff`, 30 | `0xff`, 30 |
 
-Read this as **what the vendor's software knows**, not as a wire format: the
-step from these ids to the bytes of an actual report was not traced, and it
-would be irresponsible to publish one as the other. What *is* pinned on
-hardware stays what §4-§5 record - the effect-report byte `0x00` holds a
-colour and `0x40` stops the animation, both watched on the machine, and both
-echoed back by the device. Note also that the ring's advertised list
-(Dazzling, Firework, Garden, RowWave) is only partly present in the class:
-`Firework` and `Garden` have no string in this DLL at all, so they are
-service-level names mapped onto something else.
+Each record also carries the same handful of trailing fields: `0x64` (100)
+twice for the rear devices against `0x32`/`0x1e` (50/30) for the keyboard, and
+a `5` or a `3` in another slot. They read as per-effect limits — a percent and
+a step count — but what each one bounds was not established, so they are
+recorded as values and not interpreted. Two of them are worth noting because
+they are *absent*: the `OFF` record carries none of the colour fields the
+others do, and `Direct` carries only the percent pair.
 
-Practical consequence for this project: an effects page for this light should
-not be built from the scenario enum (`SupportedEffect`) - three different
-numberings already exist for the same names, and only two codes have been
-seen to do anything on the wire. The per-lamp output report is where the real
-feature lives, and reaching it means tracing one of these registration
-records through to the `hid_write` buffer.
+What the table changes for the code, and why this is not academic: the ring's
+`SNAKE` is `0x57`, and `0x03` — the value the app's scenario enum
+(`SupportedEffect`, §5) and this branch first shipped for a mode named Snake —
+is the **logo's and the keyboard's** id. Same name, different chip's numbering,
+and the device accepts and echoes either. The ring also registers no `WAVE`,
+`NEON`, `RAINBOW`, `STACK`, `MOTION_POINT`, `ZOOM_IN` or `SNAKE_RAINBOW` at
+all; it has `ROWWAVE`, `RAINDROP`, `FIREBALL`, `RACING`, `PINGPONG`,
+`SWIPING`, `SPROUTING`, `DISCO` and `DAZZLING` instead. So the page now offers
+exactly the intersection of the app's translated mode names with the rear
+class's table — Static, Breathing, Wave (as `ROWWAVE`), Ripple, Snake, Off —
+and `darfon::RING_EFFECTS` / `LIGHT_BAR_EFFECTS` / `LOGO_EFFECTS` carry the
+transcription, with a test that every offered id equals the table's.
+
+Still true, and the limit on how far to trust any of this: the table is **what
+the vendor's software knows**, not a proof of what the chip renders. The step
+from a registered id to a byte on the wire *is* now traced — §13's switch
+decode shows the ring setter storing the selected id straight into its frame,
+and the selector equals the id for all but two cases — but no id except the two
+watched bytes (`0x00` a held colour, `0x40` dark) has been seen as light on this
+machine. That is why the
+watched pair is still what is sent for Static and Off, and the three new
+entries are marked unconfirmed in the UI (`other_bar`) rather than presented as
+working. The ring's advertised list (Dazzling, Firework, Garden, RowWave) is
+again only partly here: `Firework` and `Garden` have no string in this DLL at
+all, so those are service-level names mapped onto something else — which is
+the per-lamp layer of §13.
 
 ## 12. The frames the driver actually sends, and its checksum rule
 
@@ -527,22 +584,133 @@ registers with a computed delay between reports (`imul …,0x3b9aca00` -
 nanoseconds - around the call at `0x180002a2d`), i.e. the animation really is
 a host-timed per-lamp stream, and there is no constant frame to copy for it.
 
-### What each class knows, from its own code window
+### Counting what each class knows
 
-Names registered inside the address window of each class (windows are taken
-around the class's device-name anchor, so a name that bleeds across a window
-edge is an artefact of the split, not a claim about that device):
+The §11 table is the per-class list; the count is the interesting part. The
+ring's class registers **14** effect names (plus `Direct`, `OPMODE` and
+`LightShow`, which are mode-of-operation entries in the vendor's vocabulary)
+while the app's runtime inventory of this machine advertised **5** for it
+(Dazzling, Firework, Garden, RowWave, Off). `Firework` and `Garden` appear
+nowhere in this DLL, so they are service-level labels mapped onto something
+else — which is the per-lamp layer below, not an id in a feature report.
 
-| class | anchor | effect names in its window |
-|---|---|---|
-| Keyboard | `0x180007fd3` | STATIC, OFF, BREATHING, WAVE, SNAKE, RIPPLE, NEON, RAINDROP, LIGHTNING, SPOT, STAR |
-| Logo | `0x180009a83` | OFF, STATIC, BREATHING, SNAKE, WAVE, NEON, SWIPING |
-| Light bar | `0x18000b0b3` | OFF, STATIC, BREATHING, SNAKE, ROWWAVE, RACING, RIPPLE, SWIPING, RAINDROP, FIREBALL |
-| Infinity ring | `0x18000cfe3` | the above plus SPROUTING, DISCO, DAZZLING, PINGPONG |
+## 13. How far the per-lamp output report is recovered
 
-The ring's class knows **14** effect names while the app's runtime inventory
-of this machine advertised **5** for it (Dazzling, Firework, Garden, RowWave,
-Off). `Firework` and `Garden` appear nowhere in this DLL, so they are
-service-level labels mapped onto something in the list above rather than
-driver effects - one more reason not to equate the app's UI vocabulary with
-the wire.
+The layer that carries the vendor's animated modes is `hid_write` on the same
+interface, with a length of 65 — one report-ID byte plus the 64-byte output
+report the descriptor declares. What the DLL pins down, with the addresses:
+
+- **Every class sends a 65-byte output report whose only non-zero bytes are
+  `00 41 01`.** Four near-identical functions — `0x180001010`, `0x1800011e0`,
+  `0x1800013c0`, `0x180001590`, one per controller class, each ending in a
+  `hid_write` at `0x18000114d`, `0x18000132b`, `0x1800014fb`, `0x1800016cb` —
+  zero a stack buffer at `[rsp+0x30]`..`[rsp+0x70]`, pass it as the buffer
+  (`lea rdx,[rsp+0x30]`) with the device in `rcx` and the length
+  `lea r8d,[rax+0x41]` (rax zeroed: 65), after setting three bytes:
+  `mov WORD PTR [rsp+0x30],0x4100` → bytes `00 41`, then
+  `mov BYTE PTR [rsp+0x32],0x01`. Each of them also stores its caller's length
+  word into `[device+0x28]`, so they are the per-class entry point for an
+  output report, and this is the frame that goes out. Byte 0 is the report ID,
+  byte 1 carries `0x41` (the report's own length, as a field), byte 2 `0x01`.
+  What fills the other 62 bytes on a non-default call was not traced; the
+  payload path that *is* traced is the next two points.
+- **The body is a straight 64-byte copy.** The shared writer `0x180001930`
+  branches on `cmp esi,0x40`, and on the ≥64 path moves four `movups` from
+  `[rbx]`, `[rbx+0x10]`, `[rbx+0x20]`, `[rbx+0x30]` into the buffer at
+  `rbp-0x78` — i.e. the payload is built by the *caller* as one 64-byte struct
+  and copied verbatim. Its second site passes `movsxd r8,eax` with
+  `lea eax,[rsi+0x1]`: a variable-length write of `count + 1` bytes.
+- **The caller lays the body out four bytes per lamp.** Its only direct caller
+  is `0x180009953`, inside the logo class's window (function
+  `0x180009890`-`0x180009990`). Its loop runs `rdx` from 0 to
+  `[rbx+0x118]` (the controller's lamp count), with the entry at
+  `body + rdx*4`:
+
+  ```
+  0x180009900  lea   rcx,[rsp+0x21] ; body
+  0x180009905  lea   rcx,[rcx+rdx*4]
+  0x180009909  movzx eax,BYTE PTR [r11+rcx*1]
+  0x18000990e  mov   BYTE PTR [rcx],al          ; entry byte 0
+  0x180009910  movzx eax,BYTE PTR [r10+rdx*4+0x1]
+  0x180009916  mov   BYTE PTR [rcx+0x1],al      ; entry byte 1
+  0x180009919  movzx eax,BYTE PTR [r8]          ; r8 = r10+0x2, walked with rdx
+  0x18000991d  mov   BYTE PTR [rcx+0x2],al      ; entry byte 2
+  0x18000992f  mov   BYTE PTR [rcx+0x3],0x0     ; entry byte 3 is always zero
+  0x180009920  lea   rax,[rdi+rcx*1]
+  0x180009924  cmp   rax,0x200                  ; a bounds guard on the array
+  ```
+
+  Two source arrays feed it: `[rbx+0x110]` (per-lamp, four-byte records whose
+  byte 0 is *skipped*) and another walked at the destination's offset. So the
+  layout is **four bytes per lamp, three of them carried through from the
+  controller's state and one constant zero**, up to 16 lamps per report — and
+  with the vendor's own counts (36 for the ring, 104 for the keyboard) the
+  animation is a *sequence* of such reports, host-timed: the ring builder's
+  `imul …,0x3b9aca00` is a nanosecond delay between them.
+
+What is **not** recovered, and is the reason nothing was implemented from this:
+which of the three carried bytes is position/index and which two are colour,
+whether the record's skipped byte 0 is a lamp index that the report addresses
+differently, and what byte 2 of a four-byte lamp record means when the source
+record is itself four bytes. Those need either the class's own vtable method
+traced (the four class writers have no direct caller to start from) or a live
+capture of the Windows app driving one lamp while everything else is off. The
+logo — the one device whose caller is traced here — answers nothing back for an
+output report, so a payload built from the partial layout could not be attested
+the way §4's feature frames can; it could only be watched for. That is the
+state of this layer: structure yes, semantics no, code no.
+
+### The ring setter, and the ids it can actually put on the wire
+
+The step §11 left open — from a registered id to the bytes of a report — is
+closed for the ring by one function: `0x180002960`-`0x180002d07`, reached when
+the class is told to show an effect. It takes a one-byte selector, bounds it at
+`0xee` (`lea eax,[r10-0x1]; cmp eax,0xed; ja 0x180002bd2`), dispatches through a
+two-level jump table (index bytes at `.text+0x2d74`, dword targets at `+0x2d10`,
+both image-relative), and each case stores the wire byte with `mov r15b,<id>`
+plus, for the animated ones, `mov BYTE PTR [rbp-0x1e],0x5`. The shared tail at
+`0x180002bce` writes that register into the frame template (`mov BYTE PTR
+[rbp-0x26],r15b`) and calls `hid_send_feature_report` at `0x180002c51` with
+`r8d = 9`.
+
+Decoding the table (script: `scripts-dllringswitch.py` in the scratch dir) gives:
+
+```
+selector 0x01 -> id 0x01 STATIC        0x57 -> 0x57 SNAKE      0x5f -> 0x5f PINGPONG
+        0x02 ->    0x02 BREATHING            0x58 ->    0x58 RIPPLE     0x61 ->    0x61 SWIPING
+        0x04 ->    0x03 (the logo's SNAKE id) 0x59 ->    0x59 RAINDROP  0x62 ->    0x62 SPROUTING
+        0x05 ->    0x08 slot 0x05            0x5b ->    0x5b FIREBALL   0x63 ->    0x63 DISCO
+        0x0a ->    0x0a DAZZLING             0x5d ->    0x5d ROWWAVE    0xee ->    0xee LightShow
+        0x12 ->    0x12                      0x5e ->    0x5e RACING     0x22 ->    0x22 OPMODE
+        0x25/0x26/0x28/0x29 -> identity      0x60 ->    0x60 (no name)  0x64 ->    0x64 (no name)
+```
+
+Three things fall out.
+
+- **The selector is the wire id**, with two rewrites (`0x04`→`0x03`,
+  `0x05`→`0x08`). So the class's registered table and the bytes on the wire are
+  one vocabulary, which is what makes it safe to send a registered id at all.
+- **The frame is not the one the watched writes used.** Here the id sits at
+  byte 2 — `08 05 <effect> 01 <brightness> 01 00 CK`, the
+  `08 05 01 01 32 01 00 ef` of §12 — where §4's measured frames put the zone at
+  byte 2 and the id at byte 5 (`08 05 <zone> 05 <brightness> <effect> 01 CK`).
+  Both were accepted and echoed by the device, and only the second was seen as
+  light. So `darfon::driver_effect_frame_id` is a second builder, not a
+  correction of the first, and the patch sends the driver's own shape only for
+  the effects whose ids came from the driver's own table.
+- **Two selectable ids have no name in the class table**: `0x60` and `0x64`,
+  sitting in the gaps of the registered run (`0x5f`…`0x61`, after `0x63`). The
+  app's inventory of this chassis advertises exactly two effects the driver has
+  no string for — `Firework` and `Garden` — so those two slots are the best
+  available candidates. A candidate is not evidence: nothing is offered under
+  either name, and if the visual test shows the named effects moving, the next
+  probe is to send `0x60` and `0x64` and see which is which.
+
+The same function also shows the animation is *not* a per-lamp stream on this
+device: the ring's setter sends a short run of 9-byte feature reports with a
+host-side pause between them — `add rax,0x249f0` on the 100 ns clock, i.e.
+150,000 ticks = **15 ms**, split into the `xtime` handed to `_Thrd_sleep` at
+`0x180002c5d`-`0x180002c8c`. That is the same interval this repository already
+uses as `sunrex::REPORT_GAP`, which is why the strip's sequence costs about
+0.17 s for twelve frames. The 64-byte output report of the logo class is a
+different layer, and nothing in the ring's setter touches it.
