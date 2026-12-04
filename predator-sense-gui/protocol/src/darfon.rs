@@ -362,20 +362,26 @@ pub const LOGO_LAMPS: [u8; 3] = [0x01, 0x02, 0x03];
 /// [`LOGO_EFFECTS`]).
 pub const LOGO_MODE_OFF: u8 = 0x10;
 
-/// The logo's mode report as its class builds it: `08 01 01 05 <mode> 01 00 CK`.
+/// The logo's mode report as its class builds it: `08 01 <mode> 05
+/// <brightness> 01 00 CK`.
 ///
-/// Read off the setter at `0x180002020`: the template at `[rbp-0x30]` is
-/// `08 01 01 05` (`mov DWORD PTR [rbp-0x30],0x5010108`), the variable byte at
-/// `[rbp-0x2c]` is the function's fourth argument, and the last byte is written
-/// as `not(arg + 0x10)` at `0x18000206c`-`0x180002089`. The trace names that
-/// argument only as the value that also feeds its own checksum, so it is filled
-/// here with the effect id the class registers (`STATIC = 0x01`, `BREATHING =
-/// 0x02`, `OFF = 0x10`) rather than with a brightness - nothing in this function
-/// carries a percent.
-pub fn logo_mode_frame(mode: u8) -> [u8; FEATURE_LEN] {
-    let mut report = [0x08, 0x01, 0x01, 0x05, mode, 0x01, 0x00, 0x00];
-    report[7] = mode.wrapping_add(0x10);
-    report[7] = !report[7];
+/// Read off the builder at `0x180002020`: the template constants land at
+/// `[rbp-0x30]` (`mov DWORD PTR [rbp-0x30],0x5010108` → `08 01 01 05`), the
+/// variable byte at `[rbp-0x2c]` is the function's fourth argument, and the
+/// tail is written as `not(that argument + 0x10)` at
+/// `0x18000206c`-`0x180002089`. The slot order is not a guess: this is the same
+/// frame family as the ring's `08 05 01 01 32 01 00 ef` from §12, whose tail is
+/// `!(sum of the other six bytes)` = `!0x10` = `0xEF`, and whose byte 4 is the
+/// percent (`0x32` = 50). Here the same position is the only variable byte, and
+/// `0x10` is again the sum of the six fixed bytes - so byte 4 is the
+/// **brightness**, not the mode, and passing an effect id there would set the
+/// lamp to 1-16 %. The mode is byte 2: `01` in the class's own default template,
+/// which is `STATIC` in [`LOGO_EFFECTS`].
+pub fn logo_mode_frame(mode: u8, brightness: u8) -> [u8; FEATURE_LEN] {
+    let head = [0x08, 0x01, mode, 0x05, brightness.min(100), 0x01, 0x00];
+    let mut report = [0u8; FEATURE_LEN];
+    report[..7].copy_from_slice(&head);
+    report[7] = driver_checksum(&head);
     report
 }
 
@@ -398,10 +404,10 @@ pub const LOGO_FRAMES: usize = 1 + LOGO_LAMPS.len();
 /// mode frame, then one colour frame per lamp. The class waits 50 ms between
 /// these reports (`add rax,0x7a120` on the 100 ns clock at `0x180002104`);
 /// callerspace already paces its sequence at 15 ms per report.
-pub fn logo_command(mode: u8, color: (u8, u8, u8)) -> Vec<[u8; FEATURE_LEN]> {
+pub fn logo_command(mode: u8, brightness: u8, color: (u8, u8, u8)) -> Vec<[u8; FEATURE_LEN]> {
     let (red, green, blue) = color;
     let mut frames = Vec::with_capacity(LOGO_FRAMES);
-    frames.push(logo_mode_frame(mode));
+    frames.push(logo_mode_frame(mode, brightness));
     for lamp in LOGO_LAMPS {
         frames.push(logo_lamp_frame(lamp, red, green, blue));
     }
@@ -656,8 +662,17 @@ mod tests {
         // The mode frame, sealed the way the class does it (`not(mode + 0x10)`
         // at 0x18000206c-0x180002089), for its own STATIC id.
         assert_eq!(
-            logo_mode_frame(0x01),
-            [0x08, 0x01, 0x01, 0x05, 0x01, 0x01, 0x00, 0xEE]
+            logo_mode_frame(0x01, 0x32),
+            [0x08, 0x01, 0x01, 0x05, 0x32, 0x01, 0x00, 0xEF]
+        );
+        // Same frame family as the ring's `08 05 01 01 32 01 00 ef`: byte 2 is
+        // the mode, byte 4 the percent, and the tail is the sum of the six
+        // fixed bytes complemented. If byte 4 were the mode, this pair of
+        // assertions could not both hold.
+        assert_eq!(driver_effect_frame_id(0x01, 0x32)[4], 0x32);
+        assert_eq!(
+            driver_checksum(&[0x08, 0x05, 0x01, 0x01, 0x32, 0x01, 0x00]),
+            0xEF
         );
         // A lamp frame, and the driver's arithmetic for its tail byte
         // (`!(B + G + R + 0x19)` at 0x18000214b-0x18000216d) - which is the
@@ -668,9 +683,9 @@ mod tests {
         assert_eq!(lamp[7], !as_the_driver_does);
         assert_eq!(lamp[7], checksum(&[0x14, 0x01, 0x01, 0x00, 0xAE, 0xC7, 0x03]));
         // One mode report, then one per lamp - the logo is three LEDs.
-        let all = logo_command(0x01, (0x00, 0xAE, 0xC7));
+        let all = logo_command(0x01, 0x32, (0x00, 0xAE, 0xC7));
         assert_eq!(all.len(), LOGO_FRAMES);
-        assert_eq!(all[0], logo_mode_frame(0x01));
+        assert_eq!(all[0], logo_mode_frame(0x01, 0x32));
         assert_eq!(
             &all[1..],
             [

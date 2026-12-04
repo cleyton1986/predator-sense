@@ -618,17 +618,17 @@ pub fn set_keyboard_effect(
 /// says (`3 LEDs, three different colours`). A keyboard-shaped frame addresses
 /// none of them, which is why choosing a colour did nothing on a PH18-73.
 ///
-/// `brightness_pct` and `speed` have no field in either frame: the page's
-/// brightness control does nothing to this light, recorded rather than faked.
+/// `brightness_pct` rides byte 4 of the mode report - the same slot the ring's
+/// driver frame carries its percent in. `speed` has no field in either frame.
 /// And nothing here is observed lighting up: the logo answers `HIDIOCGFEATURE`
 /// with a fixed status report (`88 00 01 06 5e 01 01 00`), not with what it
 /// stored, so this path has no attestation channel and needs an owner's eyes.
-fn logo_frames(effect: Option<LogoEffect>, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
-    let (mode, color) = match effect {
-        None => (darfon::LOGO_MODE_OFF, (0, 0, 0)),
-        Some(effect) => (effect.wire_code(), color),
+fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
+    let (mode, brightness, color) = match effect {
+        None => (darfon::LOGO_MODE_OFF, 0, (0, 0, 0)),
+        Some(effect) => (effect.wire_code(), brightness_pct.min(100), color),
     };
-    darfon::logo_command(mode, color)
+    darfon::logo_command(mode, brightness, color)
         .into_iter()
         .map(with_report_id)
         .collect()
@@ -636,9 +636,9 @@ fn logo_frames(effect: Option<LogoEffect>, color: (u8, u8, u8)) -> Vec<[u8; REPO
 
 /// Applies a logo effect, or turns it off (`effect: None`).
 pub fn set_logo(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> Result<(), String> {
-    let _ = (brightness_pct, speed);
+    let _ = speed; // no speed field in this grammar (darfon::logo_mode_frame)
     let (file, path) = open(DeviceKind::Logo)?;
-    let reports = logo_frames(effect, color);
+    let reports = logo_frames(effect, brightness_pct, color);
     send_sequence(DeviceKind::Logo, &file, &path, &reports)
 }
 
@@ -826,9 +826,10 @@ mod tests {
 
     #[test]
     fn the_logo_writes_the_class_mode_frame_then_one_colour_per_lamp() {
-        let frames = logo_frames(Some(LogoEffect::Static), (0x00, 0xAE, 0xC7));
+        let frames = logo_frames(Some(LogoEffect::Static), 80, (0x00, 0xAE, 0xC7));
         assert_eq!(frames.len(), darfon::LOGO_FRAMES);
-        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x01)));
+        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x01, 80)));
+        assert_eq!(frames[0][5], 80, "the percent rides byte 4 of the mode report");
         for (index, lamp) in darfon::LOGO_LAMPS.iter().enumerate() {
             assert_eq!(
                 frames[index + 1],
@@ -840,10 +841,10 @@ mod tests {
 
     #[test]
     fn turning_the_logo_off_uses_the_class_off_mode_and_no_colour() {
-        let frames = logo_frames(None, (0xFF, 0x00, 0x00));
+        let frames = logo_frames(None, 70, (0xFF, 0x00, 0x00));
         assert_eq!(
             frames[0],
-            with_report_id(darfon::logo_mode_frame(darfon::LOGO_MODE_OFF))
+            with_report_id(darfon::logo_mode_frame(darfon::LOGO_MODE_OFF, 0))
         );
         assert!(
             frames[1..].iter().all(|f| (f[4], f[5], f[6]) == (0, 0, 0)),

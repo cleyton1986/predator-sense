@@ -330,7 +330,8 @@ Measured enough to know what is missing, not implemented:
   output report, so a frame built from that partial layout could not be
   attested, only watched for, and the machine's ring already moves without it.
 - **Keyboard interface split (§16).** The keyboard's colour reports go to interface 0 and its headers/brightness/WASD block to interface 3; the app writes everything to interface 3, so only WASD moves. Diagnosed with the working recipe recorded in §16, not fixed - it changes every model sharing that writer and has no readback channel.
-- **Cover logo brightness (§15).** The class's frames carry no percent field, so the page's logo brightness control writes nothing.
+- **Cover logo per-lamp colour (§15).** The class addresses three lamps and the app writes one
+  colour to all three; separate colours per lamp would need a UI change.
 - **Speed.** The strip's effect report carries zone, brightness and effect
   only; there is no speed field in the frames measured here. The Light bar
   page's speed control therefore does nothing on this chassis. Left visible
@@ -857,10 +858,17 @@ shared helper at `0x18000244a`):
 - The class waits 50 ms between these reports (`add rax,0x7a120` on the 100 ns
   clock at `0x180002104`) - three times the 15 ms the ring uses, and the same
   15 ms `sunrex::REPORT_GAP` this repository already applies.
-- The mode byte's source is a stored state value (`[device+0x44]`), not a
-  percent: **these frames carry no brightness field**, so the page's
-  "Brightness: Cover logo" control has nothing to write here - the same
-  documented no-op as the strip's speed control.
+- **Byte 4 of the mode report is the percent, and byte 2 is the mode.** The variable byte the
+  builder takes (`[rbp-0x2c]`, from `[device+0x44]` in the caller) is the same position that
+  carries `0x32` in the ring's driver frame of §12, and the tail `!(x + 0x10)` is exactly this
+  repository's driver law - the complement of the sum of the six bytes **except byte 4**
+  (`08+01+01+05+01+00 = 0x10`), which for the ring's frame gives the observed `0xEF`. So the
+  logo's "Brightness: Cover logo" slider does have a field to write, and the effect is byte 2
+  (`01` in the class's own default template = `STATIC` in [`LOGO_EFFECTS`]).
+  Retracted here rather than silently: an earlier draft of this section claimed these frames
+  carry no brightness, which came from mis-reading which byte the checksum excludes. Getting it
+  backwards in code would have set the lamp to 1-16 % (the effect id in the brightness slot), so
+  the correction is pinned by a test, not by prose.
 
 Why the app's logo looked dead: `magic_rgb::logo_reports` was the **keyboard**
 pipeline with two header reports, one colour report `14 00 R G B 00 ck 00` and
