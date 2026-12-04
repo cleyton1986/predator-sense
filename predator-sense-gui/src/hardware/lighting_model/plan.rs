@@ -105,7 +105,9 @@ pub struct Lights {
     pub reduced_motion: bool,
     /// The bar is another model's (the PH16-72's and PH18-72's, decided by model:
     /// `light_bar::has_extended_effects`), whose effects no one has seen here: the page names
-    /// them only and shows them approximately. The PH16-71's bar keeps its own icons and
+    /// them only and shows them approximately. Or its bar is the USB strip, whose ids the
+    /// device accepts and echoes but whose animations have not been watched either
+    /// (`light_bar::effects_are_unseen`). The PH16-71's bar keeps its own icons and
     /// simulations, with or without facer's zone node.
     pub other_bar: bool,
     /// The ENE logo's effects besides Static that its capability report advertises: a theme's

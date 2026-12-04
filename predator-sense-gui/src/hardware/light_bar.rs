@@ -495,6 +495,24 @@ pub fn apply(state: &LightBarState, wake: bool) -> Result<(), String> {
     write_frame(state)
 }
 
+/// Whether this chassis's bar effects have to be shown as named-only, because
+/// their appearance has not been seen on it.
+///
+/// `Lights::other_bar` already carries that meaning for the PH16-72's and
+/// PH18-72's bar: the page names those effects and previews them
+/// approximately instead of simulating the PH16-71's look. The USB strip is in
+/// the same position for a different reason - all thirteen effect ids are
+/// attested as accepted and echoed by the device, but only `Static` and `Off`
+/// have been watched as light - so it gets the same treatment rather than a
+/// PH16-71 simulation of an animation nobody has seen.
+pub fn effects_are_unseen(transport: Option<Transport>) -> bool {
+    match transport {
+        Some(Transport::UsbStrip) => true,
+        Some(_) => has_extended_effects(),
+        None => false,
+    }
+}
+
 /// The modes the USB strip offers, in display order (Off last): exactly the
 /// ones its own effect numbering can spell, so nothing on this page is a
 /// button whose frame the strip would store and ignore.
@@ -944,6 +962,15 @@ mod tests {
             .collect();
         expected.push(LightBarMode::Off);
         assert_eq!(modes, expected);
+    }
+
+    #[test]
+    fn the_strip_shows_its_effects_as_named_only() {
+        // Accepted-and-echoed is not the same as watched: only Static and Off
+        // have been seen as light on a PH18-73, so the page must not run the
+        // PH16-71's simulation of an animation nobody has seen here.
+        assert!(effects_are_unseen(Some(Transport::UsbStrip)));
+        assert!(!effects_are_unseen(None), "no bar, no claim about its effects");
     }
 
     #[test]

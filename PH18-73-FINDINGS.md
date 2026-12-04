@@ -212,14 +212,17 @@ numbering in that module was read correctly.
    node check. The Light bar page reaches the strip on a chassis with no
    `/dev/acer-gkbbl-0` at all. `Off` on the strip is its own `MAG_OFF` frame
    rather than Static-at-zero, which is the WMI firmware's trick and does not
-   stop an animation here.
+   stop an animation here. And because only two of its thirteen effects have
+   been watched as light, the strip joins the PH16-72/PH18-72 case of
+   `Lights::other_bar`: the page names the effects and previews them
+   approximately, rather than simulating a PH16-71 bar.
 4. **`hotkey`**: the strip is replayed from the app's config record at login
    and on resume, with the same retry ladder the other restores use.
 5. **`--diagnose-lighting`**: the Darfon interfaces are named, and the report
    says which node takes a feature report and which would refuse one, so a
    pasted report answers the question instead of just listing descriptors.
 
-Tests: 20 new cells (frame bytes, the read-back rule, the product split, a
+Tests: 22 new cells (frame bytes, the read-back rule, the product split, a
 planted sysfs topology where the refusing interface is listed first, the
 mode-name table the daemon and the page must agree on, the strip's mode list,
 the config record parse). The two `Off` behaviours - WMI rewriting it to Static,
@@ -231,15 +234,15 @@ it:
 
 | crate | before | after |
 |---|---|---|
-| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1232 passed, 1 failed, 9 ignored |
-| `predator-sense-protocol` | (not run separately) | 128 passed, 0 failed |
+| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1233 passed, 1 failed, 9 ignored |
+| `predator-sense-protocol` | not run separately (7 of the 22 cells are new there, all green) | 128 passed, 0 failed |
 | `predator-sense-installer` | (not run separately) | 156 passed, 0 failed |
 
 The one failure is the same cell in both runs -
 `ui::lighting::columns::tests::two_columns_take_the_mockups_widths`, a
 GTK-layout width assertion unrelated to lighting hardware, already red on the
-untouched tag on this machine (GTK 4.24.1, libadwaita 1.10.0). +11 cells in the
-GUI crate is exactly the cells this change adds there.
+untouched tag on this machine (GTK 4.24.1, libadwaita 1.10.0). +12 in the GUI crate, +7 in
+`protocol` and +3 in `installer` is exactly what this change adds.
 
 ## 7. Open for PH18-73 parity
 
