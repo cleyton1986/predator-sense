@@ -19,6 +19,7 @@
 //! mode key, so only parsing the report descriptor tells whether it exists.
 
 use predator_sense_protocol::ec_lighting;
+use predator_sense_protocol::{darfon, sunrex};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -218,6 +219,8 @@ fn page_label(page: u16) -> Option<&'static str> {
     match page {
         EC_LIGHTING_USAGE_PAGE => Some("EC lighting controller (PredatorSense 5.x)"),
         EC_STATUS_USAGE_PAGE => Some("EC status (mode key)"),
+        darfon::VENDOR_USAGE_PAGE => Some("Darfon lighting (cover logo / Infinity Ring)"),
+        sunrex::VENDOR_USAGE_PAGE => Some("Sunrex keyboard"),
         _ => None,
     }
 }
@@ -296,6 +299,26 @@ pub fn format_node(node: &HidrawNode, out: &mut String) {
             .map(|l| format!("  <- {l}"))
             .unwrap_or_default();
         let _ = writeln!(out, "  collection 0x{page:04X}:0x{usage:04X}{label}");
+    }
+    // For a Darfon device the report has to say which of its two or three
+    // interfaces can actually be written. On a PH18-73 the vendor collection
+    // sits on interface 0 while the kernel lists interface 1 first, and a
+    // frame sent to that node is refused - the difference between "no
+    // lighting on this machine" and a working strip in an issue report.
+    if node
+        .hid_id
+        .as_deref()
+        .is_some_and(|id| id.contains(&format!("{:08X}", darfon::VENDOR)))
+    {
+        let _ = writeln!(
+            out,
+            "  Darfon lighting: {}",
+            if summary.has_usage_page(darfon::VENDOR_USAGE_PAGE) {
+                "this interface takes feature reports"
+            } else {
+                "no vendor collection here - a frame sent to this node is refused"
+            }
+        );
     }
     if summary.has_usage_page(EC_LIGHTING_USAGE_PAGE) {
         let _ = writeln!(out, "  ** EC lighting controller (PredatorSense 5.x) **");
@@ -695,6 +718,51 @@ mod tests {
         assert!(!out.contains("EC lighting controller"));
         assert!(out.contains("EC status (mode key)"));
         assert!(!out.contains("descriptor hex"));
+    }
+
+    /// The strip's real descriptor, read off a PH18-73's interface 0
+    /// (`/sys/class/hidraw/hidraw5/device/report_descriptor`) on 2026-12-04:
+    /// Usage Page 0xFF01, Usage 0x01, a 64-byte input report, a 64-byte output
+    /// report and an 8-byte feature report.
+    const STRIP_INTERFACE: [u8; 31] = [
+        0x06, 0x01, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95,
+        0x40, 0x09, 0x20, 0x81, 0x02, 0x09, 0x21, 0x91, 0x02, 0x09, 0x22, 0x95, 0x08, 0xB1, 0x02,
+        0xC0,
+    ];
+
+    #[test]
+    fn a_darfon_interface_says_whether_it_takes_a_frame() {
+        let strip = HidrawNode {
+            name: "hidraw5".into(),
+            hid_id: Some("0003:00000D62:0000A21A".into()),
+            hid_name: Some("Darfon InfiniteRing".into()),
+            descriptor: Some(STRIP_INTERFACE.to_vec()),
+        };
+        let mut out = String::new();
+        format_node(&strip, &mut out);
+        assert!(out.contains("usage pages: 0xFF01"), "{out}");
+        assert!(
+            out.contains("Darfon lighting (cover logo / Infinity Ring)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("this interface takes feature reports"),
+            "{out}"
+        );
+
+        // The same product's other interface: no vendor collection, so the
+        // report says the frame would be refused there.
+        let other = HidrawNode {
+            descriptor: Some(vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0]),
+            ..strip
+        };
+        let mut out = String::new();
+        format_node(&other, &mut out);
+        assert!(
+            out.contains("a frame sent to this node is refused"),
+            "{out}"
+        );
+        assert!(!out.contains("takes feature reports"), "{out}");
     }
 
     /// The report goes into public issues: a Bluetooth device's name, often its owner's,
