@@ -881,20 +881,28 @@ colour was chosen, and Breathing appeared not to work.
 
 What this branch now does: `protocol::darfon::{logo_mode_frame,
 logo_lamp_frame, logo_command}` (transcribed, with a cell pinning every byte
-including the two checksum derivations) and `magic_rgb::logo_frames` sending
-mode + lamp 1 + lamp 2 + lamp 3 for the Darfon logo class - the class that
-accepts `BA51 / A00A / A01A / A54A`, so the four products sharing this writer
-are all affected. **Not confirmed by observation**: the logo gives no readback,
-so this needs a look at a lid logo on any of those four models; the PH18-73's
-own lid logo is the natural first check, and until then the change is labelled
-transcribed rather than verified.
+including the two checksum derivations), and `magic_rgb::set_logo` choosing the
+grammar **by the product id of the node it opened**: `0d62:a01a` - this chassis,
+the one the class was read from - gets mode + lamp 1 + lamp 2 + lamp 3, and
+every other logo product keeps the pre-lane `logo_reports`/`LOGO_OFF_REPORTS`
+sequence byte for byte. A cell pins the dispatch (`the_logo_grammar_is_chosen_by_product_id`),
+a cell pins the old sequence to upstream's own numbers
+(`logo_static_cyan_matches_a_hand_computed_sequence`, `logo_off_sends_the_four_fixed_packets`),
+and a cell asserts the two layouts really differ (`the_two_layouts_are_actually_different_bytes`)
+so the dispatch cannot quietly become a no-op.
 
-Who else shares that writer, checked before shipping rather than after: the class
-accepts `BA51 / A00A / A01A / A54A`, so #26's PH16-72 (`0d62:ba51`) is on the same
-code. In the compatibility table no model with a Darfon logo is marked tested for RGB
-(PH16-72 and PH18-73 both read 🟡, "implemented, not tested"), and #26 itself
-reports the logo path as broken - so no claimed-working behaviour depends on the
-keyboard-shaped layout this replaces.
+That scoping is the answer to a review point, not decoration: the class accepts
+`BA51 / A00A / A01A / A54A`, so an unscoped change would have rewritten the logo
+writer for three products this lane never measured. `0xA01A` joins no list that
+was already working, and when another of the four is confirmed on this grammar
+it is added to `CLASS_LAYOUT_LOGO_PRODUCTS` rather than replacing it.
+
+**And it is now confirmed by observation, with a camera (2026-12-05 00:5x, §17):**
+asking green in the class layout moved the PH18-73's lid logo to
+green-dominant pixels, while the keyboard-shaped layout left it red and only
+brighter. The logo still has no readback channel, so the camera is the only
+attestation this path has - which is why the claim is stated per product and
+the scoping above matters.
 
 The three-lamp addressing also means a
 per-lamp colour UI is possible for this light (the official profile already
@@ -936,3 +944,51 @@ behaviour for every model that shares the keyboard writer - while the only
 remaining evidence source is someone's eyes on a keyboard. Named here with the
 working recipe's frames so that lane can start from the bytes rather than from
 a guess.
+
+## 17. A webcam as the verification channel, and what it can and cannot settle
+
+The device gives three kinds of answer, and only one of them is a light:
+the ring stores and echoes what was written (acceptance), the logo and keyboard
+answer a fixed status report (nothing), and the only place "did it glow, in what
+colour, does it animate" is observable is optically. So the lid of the acer box
+was put in front of mid's built-in webcam (`/dev/video0`, 1280x720)
+and frames were read as numbers.
+
+Method, and the one thing that had to be fixed before any number meant
+anything:
+
+- grab N raw frames straight from the device (`ffmpeg -f v4l2 ... -f rawvideo`),
+  average them;
+- **lock the camera first.** With `auto_exposure=3` (aperture priority) the
+  sensor re-exposes between states: an arm sequence that wrote red, then a
+  different encoding, then **off**, showed a whole-frame luminance rise of
+  +40 to +55 monotonically in write order - the "ring lit" reading was the
+  exposure ramping, not the light. `v4l2-ctl -c auto_exposure=1,
+  exposure_dynamic_framerate=0,white_balance_automatic=0` makes the frame
+  stable: the control for the method is **two frames 10 s apart with nothing
+  written**, which went from mean |delta| ~40 to **0.11** (626 px above the
+  24-level threshold, max 101 - noise on the keyboard edges).
+- compare **interleaved** states (on, off, on, off, ... averaged per state)
+  rather than a series: the 4x interleave gives per-pair whole-frame means of
+  -0.02 to +0.02, so any residual drift is common-mode.
+- colour is read as the mean RGB of the pixels that changed, and a static vs
+  animated distinction from the sd of luminance across a burst.
+
+What it settled:
+
+| state | result |
+|---|---|
+| logo, class layout, green vs off | **854 px changed, max delta +122**, mean on `(42,71,82)` vs off `(43,62,82)` - green channel up; the logo ROI reads green-dominant `(13,49,34)` |
+| logo, keyboard layout, green vs off | 323 px, max +63, and the lit pixels stay **red-dominant `(85,27,33)`** - i.e. it responds to *brightness*, not to the colour asked for |
+| ring (`0d62:a21a`), every encoding and colour, 4x interleave | **no signal above noise** (125 px, max +47 against min -52 - symmetric, which is the signature of noise, not of a light) |
+
+That last row is **not** a finding that the ring writes fail: the ring's stored
+report after each write is exactly the frame sent (`00 08 05 02 01 64 01 00 ee`
+after a class Breathing), and the same physical strip visibly blinked during the
+click pass earlier the same night. The frame geometry explains it - at this
+position the camera sees the keyboard, the lid logo edge-on (the green streak
+near x=700), a small blue patch upper-left and two status LEDs; the rear edge
+where the ring sits is on the far side of the hinge. So the honest statement is
+**"the ring is out of this frame", and a ring claim needs the camera aimed at
+the rear edge**. Anything asserted about ring appearance without that is
+asserted on acceptance alone, which §4 already showed is not appearance.

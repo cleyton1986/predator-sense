@@ -412,12 +412,14 @@ fn write_output_report(file: &mut File, path: &Path, packet: &[u8]) -> Result<()
     })
 }
 
-fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
-    let path = find_hidraw(kind).ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
-    let file = OpenOptions::new()
+/// Open one already-resolved node, with the app's error wording. Split out
+/// because the logo path needs the product id of the node it opened and so
+/// resolves it itself.
+fn open_node(kind: DeviceKind, path: &std::path::Path) -> Result<File, String> {
+    OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&path)
+        .open(path)
         .map_err(|error| {
             crate::hardware::applog::error(&format!(
                 "Cannot open {:?} HID device at {}: {}",
@@ -429,7 +431,12 @@ fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
                 "magic_rgb_err_open_device",
                 &[&path.display().to_string(), &error.to_string()],
             )
-        })?;
+        })
+}
+
+fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
+    let path = find_hidraw(kind).ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(kind, &path)?;
     Ok((file, path))
 }
 
@@ -606,24 +613,49 @@ pub fn set_keyboard_effect(
     send_sequence(DeviceKind::Keyboard, &file, &path, &reports)
 }
 
-/// Apply a logo lighting effect, or turn it off (`effect: None`).
-/// The cover logo's reports: the Darfon class's own mode frame, then one colour
-/// report per lamp - see [`darfon::logo_command`] for the transcription.
+/// The two grammars a Darfon cover logo is known to be driven with.
 ///
-/// This replaces a layout copied from the keyboard pipeline, whose comment said
-/// the logo "has one fewer meaningful field". The class in
-/// `DarfonUSBController.dll` (`0x180002020`) says otherwise: `08 01 01 05
-/// <mode> 01 00 ck`, then `14 01 <lamp 1..=3> R G B 03 ck`, so the logo is
-/// three separately addressed lamps - which is also what the official profile
-/// says (`3 LEDs, three different colours`). A keyboard-shaped frame addresses
-/// none of them, which is why choosing a colour did nothing on a PH18-73.
+/// `Sunrex` is what this project shipped before the PH18-73 lane: the
+/// keyboard's two transaction headers, then a keyboard-shaped colour report
+/// and a keyboard-shaped effect report. It remains the default for every logo
+/// product id, because on the machines that carry the others it is the layout
+/// they have been running with, and nothing in this lane has measured them.
 ///
-/// `brightness_pct` rides byte 4 of the mode report - the same slot the ring's
-/// driver frame carries its percent in. `speed` has no field in either frame.
-/// And nothing here is observed lighting up: the logo answers `HIDIOCGFEATURE`
-/// with a fixed status report (`88 00 01 06 5e 01 01 00`), not with what it
-/// stored, so this path has no attestation channel and needs an owner's eyes.
-fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
+/// `DarfonClass` is what the logo class in `DarfonUSBController.dll`
+/// (builder `0x180002020`) sends for its own product: a mode frame, then one
+/// colour frame per lamp. It is turned on only for the product that class
+/// serves and on whose hardware it was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogoLayout {
+    Sunrex,
+    DarfonClass,
+}
+
+/// The logo products driven with [`LogoLayout::DarfonClass`].
+///
+/// `0d62:a01a` is the PH18-73's cover logo: the driver whose class was
+/// transcribed, and the device where a camera saw the layout work - asking
+/// green moved it from red-dominant `(85, 27, 33)` to green-dominant
+/// `(13, 49, 34)`, while the `Sunrex` frames left it red and only brighter
+/// (`PH18-73-FINDINGS.md` §15). Other Darfon logos may well speak this
+/// grammar; the day one reports it, it joins this list rather than replacing
+/// it, which is why the dispatch is a product test and not a blanket change.
+const CLASS_LAYOUT_LOGO_PRODUCTS: &[u16] = &[0xA01A];
+
+fn logo_layout(product: u16) -> LogoLayout {
+    if CLASS_LAYOUT_LOGO_PRODUCTS.contains(&product) {
+        LogoLayout::DarfonClass
+    } else {
+        LogoLayout::Sunrex
+    }
+}
+
+/// The logo's reports in the `DarfonClass` layout: the class's own mode frame,
+/// then one colour report per lamp - see [`darfon::logo_command`].
+///
+/// `brightness_pct` rides byte 4 of the mode frame, the same slot the ring's
+/// driver frame carries its percent in. `speed` has no field in this grammar.
+fn class_logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
     let (mode, brightness, color) = match effect {
         None => (darfon::LOGO_MODE_OFF, 0, (0, 0, 0)),
         Some(effect) => (effect.wire_code(), brightness_pct.min(100), color),
@@ -634,11 +666,89 @@ fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, color: (u8, u8, u
         .collect()
 }
 
+/// The logo's reports in the layout this project shipped before the PH18-73
+/// lane, restored verbatim for the products that had it. Its own comments are
+/// the upstream ones, kept because they record how the checksum byte was
+/// located.
+fn logo_reports(effect: LogoEffect, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> [[u8; REPORT_LEN]; 4] {
+    let code = effect.wire_code();
+    let speed_byte = 10u8.saturating_sub(speed.min(9));
+    let brightness_byte = brightness_pct.min(100);
+
+    // Color report: unlike the keyboard, this one's checksum lands on byte7,
+    // not byte8 - the logo has one fewer meaningful field (no per-zone/MAG
+    // flag, it's a single LED), so the whole report is one byte shorter in
+    // practice even though it's still sent as a 9-byte buffer.
+    let sum_color = color.0.wrapping_add(color.1).wrapping_add(color.2).wrapping_add(0x14);
+    let r3 = [
+        0x00,
+        0x14,
+        0x00,
+        color.0,
+        color.1,
+        color.2,
+        0x00,
+        checksum(sum_color),
+        0x00,
+    ];
+
+    // Effect+speed report. `param_4` (a 2nd/direction parameter on the
+    // keyboard) never has a meaningful value for a single-LED logo, so it's
+    // fixed at 0 here - byte7 is always 1 (0 + 1) and the checksum below
+    // includes it as a literal to stay traceable against the documented
+    // formula (`~(effect_code + 9 + param_4 + 1 + brightness + speed_byte)`).
+    let param4: u8 = 0;
+    let sum_effect = code
+        .wrapping_add(9)
+        .wrapping_add(param4)
+        .wrapping_add(1)
+        .wrapping_add(brightness_byte)
+        .wrapping_add(speed_byte);
+    let r4 = [
+        0x00,
+        0x08,
+        0x00,
+        code,
+        speed_byte,
+        brightness_byte,
+        0x01,
+        param4 + 1,
+        checksum(sum_effect),
+    ];
+
+    [HEADER_REPORTS[0], HEADER_REPORTS[1], r3, r4]
+}
+
+/// The logo's dedicated "off" sequence - unlike the keyboard (which turns
+/// itself off by name), this device has one, and it is what a PH16-72 report
+/// recorded as leaving the logo dark.
+const LOGO_OFF_REPORTS: [[u8; REPORT_LEN]; 4] = [
+    HEADER_REPORTS[0],
+    HEADER_REPORTS[1],
+    [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB],
+    [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4],
+];
+
+fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8), layout: LogoLayout) -> Vec<[u8; REPORT_LEN]> {
+    match layout {
+        LogoLayout::DarfonClass => class_logo_frames(effect, brightness_pct, color),
+        LogoLayout::Sunrex => match effect {
+            None => LOGO_OFF_REPORTS.to_vec(),
+            Some(effect) => logo_reports(effect, brightness_pct, speed, color).to_vec(),
+        },
+    }
+}
+
 /// Applies a logo effect, or turns it off (`effect: None`).
+///
+/// The grammar is chosen from the product id of the node actually opened, so a
+/// PH18-73 gets the class layout and every other Darfon logo keeps the
+/// sequence it had before this lane.
 pub fn set_logo(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> Result<(), String> {
-    let _ = speed; // no speed field in this grammar (darfon::logo_mode_frame)
-    let (file, path) = open(DeviceKind::Logo)?;
-    let reports = logo_frames(effect, brightness_pct, color);
+    let (path, product) = find_hidraw_with_product(DeviceKind::Logo)
+        .ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(DeviceKind::Logo, &path)?;
+    let reports = logo_frames(effect, brightness_pct, speed, color, logo_layout(product));
     send_sequence(DeviceKind::Logo, &file, &path, &reports)
 }
 
@@ -726,6 +836,56 @@ mod tests {
         for effect in [KeyboardEffect::Breathing, KeyboardEffect::Wave, KeyboardEffect::Rainbow] {
             assert_eq!(direct_frame_for(effect, 100, (255, 0, 0)), None);
         }
+    }
+
+    #[test]
+    fn the_logo_grammar_is_chosen_by_product_id() {
+        // The class layout is on for the product it was transcribed from and
+        // verified on, and for nothing else: a PH18-73 gets the per-lamp
+        // frames, every other Darfon logo keeps the pre-lane sequence.
+        assert_eq!(logo_layout(0xA01A), LogoLayout::DarfonClass);
+        for product in LOGO_PRODUCTS {
+            if *product != 0xA01A {
+                assert_eq!(logo_layout(*product), LogoLayout::Sunrex, "{product:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_logo_layouts_are_actually_different_bytes() {
+        // Guards the dispatch: if both layouts ever produce the same sequence
+        // the product test stops meaning anything and this lane is a no-op.
+        let class = logo_frames(Some(LogoEffect::Static), 100, 0, (0, 255, 0), LogoLayout::DarfonClass);
+        let sunrex = logo_frames(Some(LogoEffect::Static), 100, 0, (0, 255, 0), LogoLayout::Sunrex);
+        assert_eq!(class.len(), darfon::LOGO_FRAMES);
+        assert_eq!(sunrex.len(), 4);
+        assert_ne!(class, sunrex);
+        assert_ne!(class[0], sunrex[0]);
+    }
+
+    // The pre-lane layout, pinned to the bytes upstream shipped so the
+    // scoping above can be read as "unchanged for other models".
+    #[test]
+    fn logo_static_cyan_matches_a_hand_computed_sequence() {
+        let reports = logo_reports(LogoEffect::Static, 100, 0, (0, 220, 255));
+        assert_eq!(reports[0], HEADER_REPORTS[0]);
+        assert_eq!(reports[1], HEADER_REPORTS[1]);
+        // Checksum on byte7, not byte8 (see logo_reports doc comment).
+        // Hand-computed and written as literals here: upstream's version of
+        // this cell recomputed the expectation with the same `!sum` expression
+        // the code uses, so it could not fail if the formula changed.
+        //   colour: 0 + 220 + 255 = 475 -> 219, + 0x14 = 239 -> !239 = 0x10
+        //   effect: 1 + 9 + 0 + 1 + 100 + 10 = 121 -> !121 = 0x86
+        assert_eq!(reports[2], [0x00, 0x14, 0x00, 0x00, 0xDC, 0xFF, 0x00, 0x10, 0x00]);
+        assert_eq!(reports[3], [0x00, 0x08, 0x00, 0x01, 0x0A, 0x64, 0x01, 0x01, 0x86]);
+    }
+
+    #[test]
+    fn logo_off_sends_the_four_fixed_packets() {
+        assert_eq!(LOGO_OFF_REPORTS[0], HEADER_REPORTS[0]);
+        assert_eq!(LOGO_OFF_REPORTS[1], HEADER_REPORTS[1]);
+        assert_eq!(LOGO_OFF_REPORTS[2], [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB]);
+        assert_eq!(LOGO_OFF_REPORTS[3], [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4]);
     }
 
     #[test]
@@ -826,7 +986,13 @@ mod tests {
 
     #[test]
     fn the_logo_writes_the_class_mode_frame_then_one_colour_per_lamp() {
-        let frames = logo_frames(Some(LogoEffect::Static), 80, (0x00, 0xAE, 0xC7));
+        let frames = logo_frames(
+            Some(LogoEffect::Static),
+            80,
+            0,
+            (0x00, 0xAE, 0xC7),
+            LogoLayout::DarfonClass,
+        );
         assert_eq!(frames.len(), darfon::LOGO_FRAMES);
         assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x01, 80)));
         assert_eq!(frames[0][5], 80, "the percent rides byte 4 of the mode report");
@@ -841,7 +1007,7 @@ mod tests {
 
     #[test]
     fn turning_the_logo_off_uses_the_class_off_mode_and_no_colour() {
-        let frames = logo_frames(None, 70, (0xFF, 0x00, 0x00));
+        let frames = logo_frames(None, 70, 0, (0xFF, 0x00, 0x00), LogoLayout::DarfonClass);
         assert_eq!(
             frames[0],
             with_report_id(darfon::logo_mode_frame(darfon::LOGO_MODE_OFF, 0))
@@ -849,6 +1015,11 @@ mod tests {
         assert!(
             frames[1..].iter().all(|f| (f[4], f[5], f[6]) == (0, 0, 0)),
             "an off write must not carry the previous colour"
+        );
+        assert_eq!(
+            logo_frames(None, 70, 0, (0xFF, 0x00, 0x00), LogoLayout::Sunrex),
+            LOGO_OFF_REPORTS.to_vec(),
+            "the products that keep the old layout must keep its fixed off sequence too"
         );
     }
 
