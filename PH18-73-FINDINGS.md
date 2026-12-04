@@ -241,10 +241,14 @@ numbering in that module was read correctly.
    because "the right devices are present" and "the app can drive them" are
    different statements, and only the second one explains a report.
 
-Tests: 22 new cells (frame bytes, the read-back rule, the product split, a
-planted sysfs topology where the refusing interface is listed first, the
-mode-name table the daemon and the page must agree on, the strip's mode list,
-the config record parse). The two `Off` behaviours - WMI rewriting it to Static,
+Tests: 28 new cells - 22 in the first pass (frame bytes, the read-back rule,
+the product split, a planted sysfs topology where the refusing interface is
+listed first, the mode-name table the daemon and the page must agree on, the
+strip's mode list, the config record parse) and 6 for the class-table layer
+(the driver's byte-exact frame, the two checksum laws' point of divergence, the
+watched-vs-class command split, the per-class disagreement of `SNAKE`, the
+offered list against the ring's own table, and the `vendor_name`/`provenance`
+pairing). The two `Off` behaviours - WMI rewriting it to Static,
 the strip keeping its own code - are pinned against each other so neither can
 be "fixed" into the other's chassis by accident.
 
@@ -253,9 +257,21 @@ it:
 
 | crate | before | after |
 |---|---|---|
-| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1233 passed, 1 failed, 9 ignored |
-| `predator-sense-protocol` | not run separately (7 of the 22 cells are new there, all green) | 128 passed, 0 failed |
+| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1234 passed, 1 failed, 10 ignored |
+| `predator-sense-protocol` | not run separately | 133 passed, 0 failed |
 | `predator-sense-installer` | (not run separately) | 156 passed, 0 failed |
+
+The ignored count is 10 rather than 9 because the strip's hardware cell is one
+of them, and it passes when run on purpose:
+`cargo test -- --ignored the_real_strip` writes, reads the device's echo and
+puts the frame back.
+
+One gate note so nobody re-walks it: `tools/leak-check.sh --diff` reports 2
+FAIL / 1 WARN over this branch, and all three are **context lines of upstream
+text inside my hunks** — `protocol/src/lib.rs:39`'s
+`/tmp/predator-sense-tray.log` and the README's `~/.claude/settings.json`
+paragraph from `11b85de`. The lines this branch adds are clean; the tool checks
+the hunk, not just the `+`.
 
 The one failure is the same cell in both runs -
 `ui::lighting::columns::tests::two_columns_take_the_mockups_widths`, a
