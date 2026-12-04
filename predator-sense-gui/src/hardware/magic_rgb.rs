@@ -971,4 +971,50 @@ mod tests {
         let frames = strip_frames(darfon::StripEffect::Off, 0, (0, 0, 0));
         assert_eq!(frames[3], [0x00, 0x08, 0x05, 0x00, 0x05, 0x00, 0x40, 0x01, 0xAC]);
     }
+
+    /// The same lookup, sequence and read-back against the real device.
+    ///
+    /// Deliberately `#[ignore]`: on any machine without the strip there is
+    /// nothing to assert, and a passing absence would be worse than no test -
+    /// so it *fails* where there is no device, and is only run where someone
+    /// means it: `cargo test -- --ignored` on the laptop. It writes the strip
+    /// off, checks the device echoes the frame it was given, then puts back
+    /// the frame it found there first.
+    /// A byte string for the failure message only.
+    fn hex(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
+    fn the_real_strip_takes_the_sequence_and_echoes_it() {
+        let before = strip_state().expect("no strip reachable on this machine");
+        let sent = darfon::strip_command(darfon::StripEffect::Off, 0, (0, 0, 0));
+        set_strip(darfon::StripEffect::Off, 0, 0, 0, 0)
+            .expect("the strip refused the sequence");
+        let after = strip_state().expect("the strip stopped answering reads");
+        let last = sent.last().unwrap();
+        assert!(
+            darfon::read_back_matches(last, &after),
+            "wrote {}, device stores {} - the last report of the sequence \
+             should be what comes back",
+            hex(last),
+            hex(&after)
+        );
+        // Put the machine back as found: the slot held a frame, so send it.
+        let (file, path) = open(DeviceKind::Ring).expect("the node disappeared");
+        let mut report = [0u8; REPORT_LEN];
+        report[1..].copy_from_slice(&before);
+        crate::hardware::hid_rgb::set_feature(&file, &mut report).unwrap_or_else(|error| {
+            panic!(
+                "could not restore {} on {}: {error}",
+                hex(&before),
+                path.display()
+            )
+        });
+    }
 }
