@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use crate::hardware::blanking::Blanking;
 use crate::hardware::lighting_renderer::{renderer, Light, LightingRenderer};
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 
 const DEVICE: &str = "/dev/acer-gkbbl-0";
 const TARGET_LIGHT_BAR: u8 = 0x02;
@@ -121,6 +121,9 @@ impl LightBarMode {
 
     /// The modes this chassis offers, in display order (Off last).
     pub fn available() -> Vec<LightBarMode> {
+        if crate::hardware::light_bar::transport() == Some(Transport::UsbStrip) {
+            return strip_modes();
+        }
         let mut modes: Vec<LightBarMode> = Self::ALL
             .into_iter()
             .filter(|mode| *mode != Self::Off)
@@ -286,7 +289,75 @@ pub fn has_extended_effects() -> bool {
 ///
 /// `PREDATOR_SENSE_FORCE_MODEL=PH16-71` opts an unlisted chassis in.
 pub fn is_available() -> bool {
-    Path::new(DEVICE).exists() && crate::hardware::sysinfo::product_matches(LIGHT_BAR_MODELS)
+    transport().is_some()
+}
+
+/// Where this chassis's bar actually hangs off.
+///
+/// Three transports, never more than one per machine, in the order they were
+/// confirmed:
+/// - the per-zone node (`/dev/acer-lightbar-0`) on a PH16-71,
+/// - facer's WMI node on the chassis named in [`LIGHT_BAR_MODELS`],
+/// - the USB "Infinity Ring" strip (`0d62:a21a`) on a chassis whose bar is a
+///   USB HID device instead: a PH18-73 has no `/dev/acer-gkbbl-0` at all
+///   (facer is not even loaded for it) and no WMI method 20 answer, and its
+///   bar is reached through `hardware::magic_rgb`. Measured on that chassis
+///   on 2026-12-04.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Zones,
+    Wmi,
+    UsbStrip,
+}
+
+pub fn transport() -> Option<Transport> {
+    // The zone check goes to `light_bar_zones` directly, not through
+    // `capabilities::get()`: the capability table asks `is_available()` while
+    // it is still being built, and a `get()` from in there would re-enter the
+    // cache that is filling it.
+    if crate::hardware::light_bar_zones::is_available() {
+        return Some(Transport::Zones);
+    }
+    if Path::new(DEVICE).exists() && crate::hardware::sysinfo::product_matches(LIGHT_BAR_MODELS) {
+        return Some(Transport::Wmi);
+    }
+    if crate::hardware::magic_rgb::is_ring_available() {
+        return Some(Transport::UsbStrip);
+    }
+    None
+}
+
+/// The bar's modes as this transport spells them. The USB strip has its own
+/// effect numbering (the official app's `SupportedEffect`), so a mode with no
+/// entry in [`strip_effect_for`] is not offered at all rather than sent as a
+/// frame the strip would store and ignore.
+impl LightBarMode {
+    /// The strip's effect for this mode, or `None` where this grammar has no
+    /// such effect.
+    pub fn strip_effect(self) -> Option<predator_sense_protocol::darfon::StripEffect> {
+        use predator_sense_protocol::darfon::StripEffect;
+        Some(match self {
+            Self::Static => StripEffect::Static,
+            Self::Breathing => StripEffect::Breathing,
+            Self::Wave => StripEffect::Wave,
+            Self::Snake => StripEffect::Snake,
+            Self::Ripple => StripEffect::Ripple,
+            Self::Neon => StripEffect::Neon,
+            Self::Rainbow => StripEffect::Rainbow,
+            Self::Lightning => StripEffect::Lightning,
+            Self::Stack => StripEffect::Stack,
+            Self::MotionPoint => StripEffect::MotionPoint,
+            Self::SnakeRainbow => StripEffect::SnakeRainbow,
+            Self::ZoomIn => StripEffect::ZoomIn,
+            Self::Off => StripEffect::Off,
+            // No spelling in the strip's numbering: the WMI bar's `Scanner`
+            // id 0x06 is a different firmware's table - 0x06 there is
+            // `RAIN_DROP`, which is not this app's Scanner. Same for Strobe.
+            // Neither is offered on this page rather than sent as a frame the
+            // strip would store and ignore.
+            Self::Strobe | Self::Scanner => return None,
+        })
+    }
 }
 
 fn frame(state: &LightBarState) -> [u8; 16] {
@@ -311,11 +382,47 @@ fn frame(state: &LightBarState) -> [u8; 16] {
 /// flattens the three zones to one colour; elsewhere it is the WMI frame as
 /// before.
 fn write_frame(state: &LightBarState) -> Result<(), String> {
-    if crate::hardware::capabilities::get().light_bar_zones {
-        crate::hardware::light_bar_zones::write(state)
-    } else {
-        write_wmi(state)
+    match transport() {
+        Some(Transport::Zones) => crate::hardware::light_bar_zones::write(state),
+        Some(Transport::Wmi) => write_wmi(state),
+        Some(Transport::UsbStrip) => write_strip(state),
+        None => Err(no_bar_error()),
     }
+}
+
+/// What to say when this machine has no bar at all. The node named in the
+/// message has to be the one actually looked for: a USB-strip chassis has no
+/// `/dev/acer-gkbbl-0`, and a refusal naming it sends the next reader to the
+/// wrong driver.
+fn no_bar_error() -> String {
+    if Path::new(DEVICE).exists() {
+        tf("rgb_err_device_not_found", &[DEVICE])
+    } else {
+        t("magic_rgb_err_device_not_found").to_string()
+    }
+}
+
+/// The USB strip's turn. Cost per apply, against one 16-byte WMI write:
+/// twelve 9-byte feature reports - four per zone, three zones - and the
+/// 15 ms gap the controller needs between them, so about 0.17 s. That is why
+/// this path takes the same single call per state the other two do, and why
+/// nothing here retries a frame the device did not refuse.
+///
+/// `speed` has no field in this grammar: the strip's effect report carries
+/// zone, brightness and effect only, so the bar's speed control does nothing
+/// on this chassis (recorded in `PH18-73-FINDINGS.md`, not papered over).
+fn write_strip(state: &LightBarState) -> Result<(), String> {
+    let effect = match state.mode.strip_effect() {
+        Some(effect) => effect,
+        None => return Err(tf("hid_rgb_err_unsupported_mode", &[])),
+    };
+    crate::hardware::magic_rgb::set_strip(
+        effect,
+        state.brightness,
+        state.red,
+        state.green,
+        state.blue,
+    )
 }
 
 fn write_wmi(state: &LightBarState) -> Result<(), String> {
@@ -339,8 +446,19 @@ fn write_wmi(state: &LightBarState) -> Result<(), String> {
 /// function because it did not: [`unblank`] wrote the saved state raw, so a bar
 /// the user had switched off came back at its last colour the first time the
 /// idle watcher woke it.
-fn on_wire(state: &LightBarState) -> LightBarState {
+fn on_wire(state: &LightBarState, transport: Transport) -> LightBarState {
     if state.mode == LightBarMode::Off {
+        if transport == Transport::UsbStrip {
+            // The strip's numbering has a real Off (`MAG_OFF`), so it gets
+            // that rather than Static at zero brightness. Zero brightness is
+            // still carried with it: that is the frame measured to hold the
+            // strip dark, and the device stores the brightness alongside the
+            // effect.
+            return LightBarState {
+                brightness: 0,
+                ..*state
+            };
+        }
         return LightBarState {
             mode: LightBarMode::Static,
             brightness: 0,
@@ -355,17 +473,18 @@ fn on_wire(state: &LightBarState) -> LightBarState {
 /// other modes are accepted but the strip stays dark until one Breathing
 /// frame has gone through - the sequence Venator's `lightbar wake` uses.
 pub fn apply(state: &LightBarState, wake: bool) -> Result<(), String> {
-    if !is_available() {
-        return Err(tf("rgb_err_device_not_found", &[DEVICE]));
-    }
+    let transport = transport().ok_or_else(no_bar_error)?;
     if state.mode == LightBarMode::Off {
-        return write_frame(&on_wire(state));
+        return write_frame(&on_wire(state, transport));
     }
     // The Breathing wake frame is a workaround for the single-colour node.
     // The zone node relights from brightness 0 directly: measured on the old
     // EC-window path first, and on its per-zone WMI path on a PH16-71 on
-    // 2026-10-17 (Off to Static per zone, no wake frame).
-    let needs_wake = !crate::hardware::capabilities::get().light_bar_zones;
+    // 2026-10-17 (Off to Static per zone, no wake frame). The strip needs no
+    // wake either: it is a different controller, and its Off and Static
+    // frames were seen to change the light directly on a PH18-73.
+    let needs_wake =
+        !crate::hardware::capabilities::get().light_bar_zones && transport != Transport::UsbStrip;
     if wake && needs_wake && state.mode != LightBarMode::Breathing && state.mode != LightBarMode::Off {
         write_frame(&LightBarState {
             mode: LightBarMode::Breathing,
@@ -374,6 +493,41 @@ pub fn apply(state: &LightBarState, wake: bool) -> Result<(), String> {
         thread::sleep(Duration::from_millis(300));
     }
     write_frame(state)
+}
+
+/// The modes the USB strip offers, in display order (Off last): exactly the
+/// ones its own effect numbering can spell, so nothing on this page is a
+/// button whose frame the strip would store and ignore.
+fn strip_modes() -> Vec<LightBarMode> {
+    let mut modes: Vec<LightBarMode> = LightBarMode::ALL
+        .into_iter()
+        .chain(LightBarMode::EXTENDED)
+        .filter(|mode| *mode != LightBarMode::Off && mode.strip_effect().is_some())
+        .collect();
+    modes.push(LightBarMode::Off);
+    modes
+}
+
+/// The state a blank writes.
+///
+/// On the WMI transports that is the saved mode at brightness 0, because the
+/// "off" id inherited from the Windows tables does not blank anything there
+/// (see [`blank`]). The strip has a real Off in its own numbering, and it is
+/// the frame that stops the animation instead of only darkening it: a PH18-73
+/// strip cycles from boot, and a dark-but-running strip still keeps the
+/// controller moving.
+fn blank_state(saved: LightBarState, transport: Transport) -> LightBarState {
+    if transport == Transport::UsbStrip {
+        return LightBarState {
+            mode: LightBarMode::Off,
+            brightness: 0,
+            ..saved
+        };
+    }
+    LightBarState {
+        brightness: 0,
+        ..saved
+    }
 }
 
 /// Blanks the bar without touching the saved state, so the idle watcher can
@@ -387,7 +541,13 @@ pub fn blank() -> Result<(), String> {
     let saved = crate::config::load_app_config()
         .light_bar
         .unwrap_or_default();
-    blank_through(renderer(), &BLANKING, saved, &mut write_frame)
+    blank_through(
+        renderer(),
+        &BLANKING,
+        saved,
+        transport().ok_or_else(no_bar_error)?,
+        &mut write_frame,
+    )
 }
 
 /// [`blank`] with its renderer, flag and writer passed in, for the tests.
@@ -395,6 +555,7 @@ fn blank_through(
     renderer: &LightingRenderer,
     blanking: &Blanking,
     saved: LightBarState,
+    transport: Transport,
     write: &mut dyn FnMut(&LightBarState) -> Result<(), String>,
 ) -> Result<(), String> {
     // `Blanking::set` records the flag only after the write lands, which is
@@ -404,12 +565,7 @@ fn blank_through(
     blanking.set(true, || {
         crate::hardware::blanking::blank_drawn(
             |blanked| renderer.set_blanked(Light::Bar, blanked),
-            || {
-                write(&LightBarState {
-                    brightness: 0,
-                    ..saved
-                })
-            },
+            || write(&blank_state(saved, transport)),
         )
     })
 }
@@ -432,7 +588,13 @@ pub fn unblank() {
 /// bar dark (`blanked`), else as a plain write.
 pub fn show_at_exit(state: &LightBarState, blanked: bool) -> Result<(), String> {
     if blanked {
-        unblank_through(renderer(), &BLANKING, *state, &mut write_frame)
+        unblank_through(
+            renderer(),
+            &BLANKING,
+            *state,
+            transport().ok_or_else(no_bar_error)?,
+            &mut write_frame,
+        )
     } else {
         apply(state, false)
     }
@@ -447,7 +609,13 @@ fn unblank_checked() -> Result<(), String> {
     let saved = crate::config::load_app_config()
         .light_bar
         .unwrap_or_default();
-    unblank_through(renderer(), &BLANKING, saved, &mut write_frame)
+    unblank_through(
+        renderer(),
+        &BLANKING,
+        saved,
+        transport().ok_or_else(no_bar_error)?,
+        &mut write_frame,
+    )
 }
 
 /// [`unblank_checked`] with its renderer, flag and writer passed in, for the tests.
@@ -455,6 +623,7 @@ fn unblank_through(
     renderer: &LightingRenderer,
     blanking: &Blanking,
     saved: LightBarState,
+    transport: Transport,
     write: &mut dyn FnMut(&LightBarState) -> Result<(), String>,
 ) -> Result<(), String> {
     // Through `on_wire`, not raw: a saved `Off` written literally relights the
@@ -463,7 +632,7 @@ fn unblank_through(
     blanking.set(false, || {
         crate::hardware::blanking::unblank_drawn(
             || renderer.unblank(Light::Bar),
-            || write(&on_wire(&saved)),
+            || write(&on_wire(&saved, transport)),
         )
     })
 }
@@ -490,7 +659,12 @@ mod tests {
             let renderer = testing::drawing("test.time");
             let blanking = Blanking::new();
             let seen = RefCell::new(Vec::new());
-            let result = blank_through(&renderer, &blanking, saved(), &mut |state| {
+            let result = blank_through(
+                &renderer,
+                &blanking,
+                saved(),
+                Transport::Wmi,
+                &mut |state| {
                 seen.borrow_mut()
                     .push((state.brightness, testing::blanked(&renderer, Light::Bar)));
                 Ok(())
@@ -503,7 +677,8 @@ mod tests {
             );
             let blanking = Blanking::new();
             renderer.set_blanked(Light::Bar, false);
-            let failed = blank_through(&renderer, &blanking, saved(), &mut |_| Err("EIO".into()));
+            let failed =
+                blank_through(&renderer, &blanking, saved(), Transport::Wmi, &mut |_| Err("EIO".into()));
             assert!(failed.is_err() && !blanking.is_blanked());
             assert!(
                 !testing::blanked(&renderer, Light::Bar),
@@ -523,7 +698,7 @@ mod tests {
                 wrote.borrow_mut().push(*state);
                 Ok(())
             };
-            assert!(unblank_through(&renderer, &blanking, saved(), &mut write).is_ok());
+            assert!(unblank_through(&renderer, &blanking, saved(), Transport::Wmi, &mut write).is_ok());
             assert!(
                 wrote.borrow().is_empty(),
                 "the record is not written over the renderer"
@@ -534,7 +709,7 @@ mod tests {
             // Nothing drawn: the record, as before.
             let idle = testing::renderer();
             blanking.record(true);
-            assert!(unblank_through(&idle, &blanking, saved(), &mut write).is_ok());
+            assert!(unblank_through(&idle, &blanking, saved(), Transport::Wmi, &mut write).is_ok());
             assert_eq!(*wrote.borrow(), [saved()]);
         }
     }
@@ -560,7 +735,7 @@ mod tests {
             blue: 0x30,
             ..Default::default()
         };
-        let wire = on_wire(&saved);
+        let wire = on_wire(&saved, Transport::Wmi);
         assert_eq!(wire.mode, LightBarMode::Static, "Off's own id does not blank this firmware");
         assert_eq!(wire.brightness, 0, "zero brightness is what actually blanks it");
         // Everything else has to survive, so turning the bar back on restores
@@ -577,7 +752,7 @@ mod tests {
             LightBarMode::Wave,
         ] {
             let state = LightBarState { mode, ..Default::default() };
-            assert_eq!(on_wire(&state), state, "{mode:?} must not be rewritten");
+            assert_eq!(on_wire(&state, Transport::Wmi), state, "{mode:?} must not be rewritten");
         }
     }
 
@@ -587,8 +762,8 @@ mod tests {
         // `blank()` would have written, or the bar comes back lit.
         let saved = LightBarState { mode: LightBarMode::Off, ..Default::default() };
         let blanked = LightBarState { brightness: 0, ..saved };
-        assert_eq!(frame(&on_wire(&saved))[2], frame(&blanked)[2]);
-        assert_eq!(frame(&on_wire(&saved))[2], 0);
+        assert_eq!(frame(&on_wire(&saved, Transport::Wmi))[2], frame(&blanked)[2]);
+        assert_eq!(frame(&on_wire(&saved, Transport::Wmi))[2], 0);
     }
 
     #[test]
@@ -699,5 +874,106 @@ mod tests {
         assert_eq!(LightBarMode::Static.icon_name(), "lighting-static-symbolic");
         assert_eq!(LightBarMode::Strobe.icon_name(), "lighting-strobe-symbolic");
         assert_eq!(LightBarMode::Snake.icon_name(), "lighting-scanner-symbolic");
+    }
+
+    // The USB strip of a PH18-73: a second bar transport, with the official
+    // app's own effect numbering. Measured on that chassis on 2026-12-04.
+
+    #[test]
+    fn the_strip_has_a_real_off_so_it_is_not_rewritten_as_static() {
+        // On the WMI transports mode `0x00` is Static, so Off has to be
+        // rewritten to survive. The strip's numbering carries an Off of its
+        // own (`MAG_OFF`), and rewriting it away is what left a PH18-73 strip
+        // animating in the dark.
+        let saved = LightBarState {
+            mode: LightBarMode::Off,
+            speed: 2,
+            brightness: 90,
+            ..Default::default()
+        };
+        let wire = on_wire(&saved, Transport::UsbStrip);
+        assert_eq!(wire.mode, LightBarMode::Off, "the strip's own Off goes out");
+        assert_eq!(wire.brightness, 0, "with the brightness the frame was measured at");
+        assert_eq!(wire.speed, 2, "and nothing else touched");
+        // The WMI answer for the same state is the old one.
+        assert_eq!(on_wire(&saved, Transport::Wmi).mode, LightBarMode::Static);
+        assert_eq!(on_wire(&saved, Transport::Zones).mode, LightBarMode::Static);
+    }
+
+    #[test]
+    fn the_strip_blank_stops_the_animation_rather_than_darkening_it() {
+        let saved = LightBarState {
+            mode: LightBarMode::Wave,
+            brightness: 70,
+            ..Default::default()
+        };
+        let dark = blank_state(saved, Transport::UsbStrip);
+        assert_eq!(dark.mode, LightBarMode::Off);
+        assert_eq!(dark.brightness, 0);
+        // A bar saved as Off is unblanked to exactly what blanking wrote.
+        let off = LightBarState {
+            mode: LightBarMode::Off,
+            ..Default::default()
+        };
+        assert_eq!(
+            on_wire(&off, Transport::UsbStrip),
+            blank_state(off, Transport::UsbStrip)
+        );
+        assert_eq!(blank_state(saved, Transport::Wmi).mode, LightBarMode::Wave);
+    }
+
+    #[test]
+    fn the_strip_page_offers_only_the_modes_its_numbering_can_spell() {
+        let modes = strip_modes();
+        assert_eq!(modes.last(), Some(&LightBarMode::Off), "Off stays last");
+        for dropped in [LightBarMode::Strobe, LightBarMode::Scanner] {
+            assert!(!modes.contains(&dropped), "no strip spelling for {dropped:?}");
+        }
+        for mode in &modes {
+            assert!(mode.strip_effect().is_some(), "{mode:?} would be a dead button");
+        }
+        // Everything the WMI page offers except the two unspellable modes.
+        let mut expected: Vec<LightBarMode> = LightBarMode::ALL
+            .into_iter()
+            .chain(LightBarMode::EXTENDED)
+            .filter(|m| {
+                *m != LightBarMode::Off
+                    && *m != LightBarMode::Strobe
+                    && *m != LightBarMode::Scanner
+            })
+            .collect();
+        expected.push(LightBarMode::Off);
+        assert_eq!(modes, expected);
+    }
+
+    #[test]
+    fn the_strip_effect_ids_are_the_official_apps_numbering() {
+        // The two that were watched on the machine, and therefore the two a
+        // regression here would silently break.
+        assert_eq!(LightBarMode::Static.strip_effect().unwrap().wire_id(), 0x00);
+        assert_eq!(LightBarMode::Off.strip_effect().unwrap().wire_id(), 0x40);
+    }
+
+    #[test]
+    fn the_config_name_of_a_mode_resolves_to_the_same_strip_effect() {
+        // The hotkey service replays from `config.json` by name while the page
+        // holds the enum, so the two tables must not drift: whatever name the
+        // GUI writes has to resolve to the effect the GUI would have sent.
+        for mode in LightBarMode::ALL
+            .into_iter()
+            .chain(LightBarMode::EXTENDED)
+            .collect::<Vec<_>>()
+        {
+            let name = serde_json::to_value(mode)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                predator_sense_protocol::darfon::effect_named(&name),
+                mode.strip_effect(),
+                "{name} disagrees between the page and the login replay"
+            );
+        }
     }
 }
