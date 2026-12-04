@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::i18n::{t, tf};
-use predator_sense_protocol::sunrex;
+use predator_sense_protocol::{darfon, sunrex};
 
 /// Every USB HWID this backend has ever shipped for the keyboard, across
 /// 2024-2026 hardware ("Sunrex Keyboard" through "Sunrex Keyboard 2026" in
@@ -77,8 +77,20 @@ const DIRECT_KEYBOARD_PRODUCTS: std::ops::RangeInclusive<u16> = sunrex::DIRECT_P
 /// "Darfon device" through "Darfon device 2026"), all mapped to
 /// `DarfonUSBController`/`DarfonUSBLogo`. `0xBA51` is the original chip the
 /// issue #26 report's `0d62:ba51` matches; the rest are later revisions.
-const LOGO_VENDOR: u16 = 0x0D62;
-const LOGO_PRODUCTS: &[u16] = &[0xBA51, 0xA00A, 0xA01A, 0xA20A, 0xA21A, 0xA54A, 0xA55A];
+///
+/// The rear strip is NOT in this list, and never was the same light: the
+/// Windows driver opens the two as different device classes (see
+/// [`predator_sense_protocol::darfon`]'s module docs), so a chassis with both
+/// - the PH18-73 carries `0d62:a01a` and `0d62:a21a` - needs the two product
+/// sets kept apart to put a frame on the light the user chose. Before the
+/// split this list carried the strip's products too, which made the cover
+/// logo's lookup return whichever device the kernel happened to list first.
+const LOGO_VENDOR: u16 = darfon::VENDOR;
+const LOGO_PRODUCTS: &[u16] = darfon::LOGO_PRODUCTS;
+/// The rear "Infinity Ring" strip: `AcerUSBInfiniteRing Device` in the
+/// official app, its own class in the driver.
+const RING_VENDOR: u16 = darfon::VENDOR;
+const RING_PRODUCTS: &[u16] = darfon::RING_PRODUCTS;
 
 const REPORT_LEN: usize = 9;
 /// Gap between the reports making up one command. The Windows driver sleeps
@@ -90,6 +102,7 @@ const REPORT_GAP: Duration = Duration::from_millis(15);
 enum DeviceKind {
     Keyboard,
     Logo,
+    Ring,
 }
 
 /// Keyboard lighting effects, named and wire-coded after the `MAG_*` strings
@@ -199,13 +212,31 @@ fn is_known(kind: DeviceKind, vendor: u16, product: u16) -> bool {
                     .any(|&base| (base..base + 5).contains(&product))
         }
         DeviceKind::Logo => vendor == LOGO_VENDOR && LOGO_PRODUCTS.contains(&product),
+        DeviceKind::Ring => vendor == RING_VENDOR && RING_PRODUCTS.contains(&product),
     }
 }
 
-const VENDOR_USAGE_PAGE: u16 = sunrex::VENDOR_USAGE_PAGE;
+/// The usage page of the one HID interface of each device that takes the
+/// frames. A Sunrex keyboard exposes four, a Darfon device two or three, and
+/// only the vendor collection accepts a feature report - the others answer
+/// `EINVAL`.
+fn vendor_usage_page(kind: DeviceKind) -> u16 {
+    match kind {
+        DeviceKind::Keyboard => sunrex::VENDOR_USAGE_PAGE,
+        DeviceKind::Logo | DeviceKind::Ring => darfon::VENDOR_USAGE_PAGE,
+    }
+}
 
 fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
-    let entries = fs::read_dir("/sys/class/hidraw").ok()?;
+    find_in_class(Path::new("/sys/class/hidraw"), Path::new("/dev"), kind)
+}
+
+/// The walk of `class`, with the nodes reported under `dev`, so a test can
+/// plant the HID topology of a real chassis: which interfaces a device
+/// exposes, and which of them carries the vendor collection that takes the
+/// frames.
+fn find_in_class(class: &Path, dev: &Path, kind: DeviceKind) -> Option<(PathBuf, u16)> {
+    let entries = fs::read_dir(class).ok()?;
     let mut first: Option<(PathBuf, u16)> = None;
     for entry in entries.flatten() {
         let uevent_path = entry.path().join("device/uevent");
@@ -218,17 +249,23 @@ fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
         if !is_known(kind, vendor, product) {
             continue;
         }
-        let path = PathBuf::from("/dev").join(entry.file_name());
-        // Prefer the vendor collection the official driver opens. Only the
-        // keyboard is checked this way; the logo's interfaces were never
-        // traced. With no such node the first match is kept, as before.
-        if kind == DeviceKind::Keyboard {
-            let usage_page = fs::read(entry.path().join("device/report_descriptor"))
-                .ok()
-                .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor));
-            if usage_page == Some(VENDOR_USAGE_PAGE) {
-                return Some((path, product));
-            }
+        let path = dev.join(entry.file_name());
+        // Prefer the vendor collection the official driver opens, for every
+        // device here. For the keyboard that was already the rule; for the
+        // Darfon logo and strip it was never applied, and on a PH18-73 it
+        // costs everything: the strip's two interfaces both match `0d62:a21a`
+        // and the kernel lists the *refusing* one (interface 1) first, so the
+        // first-match fallback picks a node on which
+        // `HIDIOCSFEATURE` returns `EINVAL` for every frame. Measured on that
+        // chassis on 2026-12-04: interface 0 answers `9` and reads the frame
+        // back, interfaces 1 and 2 answer `-1`. With no vendor-page node the
+        // first match is kept, as before, so a generation whose descriptor
+        // differs is left exactly as it was.
+        let usage_page = fs::read(entry.path().join("device/report_descriptor"))
+            .ok()
+            .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor));
+        if usage_page == Some(vendor_usage_page(kind)) {
+            return Some((path, product));
         }
         if first.is_none() {
             first = Some((path, product));
@@ -247,6 +284,82 @@ pub fn is_keyboard_available() -> bool {
 
 pub fn is_logo_available() -> bool {
     find_hidraw(DeviceKind::Logo).is_some()
+}
+
+/// Whether this chassis carries the rear strip as a USB device.
+///
+/// This is a second light bar, not the one `hardware::light_bar` writes: that
+/// path needs facer's `/dev/acer-gkbbl-0` and a firmware that answers WMI
+/// method 20, and a PH18-73 has neither - its bar hangs off `0d62:a21a`. The
+/// two never overlap on a machine measured here, so a caller can ask both and
+/// take whichever exists.
+pub fn is_ring_available() -> bool {
+    find_hidraw(DeviceKind::Ring).is_some()
+}
+
+/// `darfon`'s reports carry no report ID; on the wire it is a leading zero,
+/// as for every other report this module sends.
+fn with_report_id(content: [u8; darfon::FEATURE_LEN]) -> [u8; REPORT_LEN] {
+    let mut report = [0u8; REPORT_LEN];
+    report[1..].copy_from_slice(&content);
+    report
+}
+
+/// [`darfon::strip_command`]'s reports with the leading report ID this module
+/// puts on every wire write.
+fn strip_frames(
+    effect: darfon::StripEffect,
+    brightness: u8,
+    color: (u8, u8, u8),
+) -> Vec<[u8; REPORT_LEN]> {
+    darfon::strip_command(effect, brightness, color)
+        .iter()
+        .map(|content| with_report_id(*content))
+        .collect()
+}
+
+/// Puts `effect` on the rear strip, in one colour at `brightness_pct`.
+///
+/// The strip runs its animation inside its own controller, so a colour write
+/// alone cannot stop it - the effect report can. That is the whole point of
+/// [`darfon::StripEffect::Off`]: measured on a PH18-73, the strip's own boot
+/// animation goes dark on the effect frame and stays dark, while colour
+/// writes on their own leave it cycling.
+pub fn set_strip(
+    effect: darfon::StripEffect,
+    brightness_pct: u8,
+    red: u8,
+    green: u8,
+    blue: u8,
+) -> Result<(), String> {
+    let (file, path) = open(DeviceKind::Ring)?;
+    let frames = strip_frames(effect, brightness_pct, (red, green, blue));
+    send_sequence(DeviceKind::Ring, &file, &path, &frames)
+}
+
+/// The last frame the strip stored, read back with `HIDIOCGFEATURE`.
+///
+/// The device answers with exactly what it accepted - including the checksum
+/// it was given - which is what makes a frame's acceptance checkable without
+/// watching the light. Read-only; nothing here sends a report.
+pub fn strip_state() -> Option<[u8; darfon::FEATURE_LEN]> {
+    let path = find_hidraw(DeviceKind::Ring)?;
+    // `HIDIOCGFEATURE` is a read-write ioctl in the kernel's own definition,
+    // so the node has to be opened writable even though nothing is sent.
+    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let mut report = [0u8; darfon::WIRE_LEN];
+    let read = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            crate::hardware::hid_rgb::hid_feature_ioctl(0x07, report.len()),
+            report.as_mut_ptr(),
+        )
+    };
+    if read < darfon::WIRE_LEN as libc::c_int {
+        return None;
+    }
+    let content = <[u8; darfon::FEATURE_LEN]>::try_from(&report[1..]).ok()?;
+    Some(content)
 }
 
 fn find_hidraw_direct_keyboard() -> Option<PathBuf> {
@@ -749,5 +862,113 @@ mod tests {
         assert_eq!(LOGO_OFF_REPORTS[1], HEADER_REPORTS[1]);
         assert_eq!(LOGO_OFF_REPORTS[2], [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB]);
         assert_eq!(LOGO_OFF_REPORTS[3], [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4]);
+    }
+
+    // The Darfon strip of a PH18-73: what the 0d62 vendor id covers, which of
+    // its interfaces takes a frame, and the sequence measured there.
+
+    #[test]
+    fn a_chassis_with_both_darfon_devices_keeps_them_apart() {
+        // The PH18-73 carries a01a (logo) and a21a (strip) at once. Before the
+        // split both were `Logo`, so the lookup returned whichever device the
+        // kernel listed first and a logo write could land on the strip.
+        for product in darfon::LOGO_PRODUCTS {
+            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Ring, LOGO_VENDOR, *product), "{product:#06x}");
+        }
+        for product in darfon::RING_PRODUCTS {
+            assert!(is_known(DeviceKind::Ring, RING_VENDOR, *product), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Logo, RING_VENDOR, *product), "{product:#06x}");
+        }
+    }
+
+    /// Plant `class/hidraw<name>/device/{uevent,report_descriptor}` and the
+    /// matching `dev/hidraw<name>` node, as sysfs and devtmpfs present them.
+    fn plant_interface(
+        class: &Path,
+        dev: &Path,
+        name: &str,
+        product: u16,
+        descriptor: &[u8],
+    ) -> std::path::PathBuf {
+        let dir = class.join(name);
+        fs::create_dir_all(dir.join("device")).unwrap();
+        fs::write(
+            dir.join("device/uevent"),
+            format!(
+                "DRIVER=hid-generic\nHID_ID=0003:00000D62:{:08X}\nHID_NAME=Darfon\n",
+                product
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("device/report_descriptor"), descriptor).unwrap();
+        fs::create_dir_all(dev).unwrap();
+        let node = dev.join(name);
+        fs::write(&node, "").unwrap();
+        node
+    }
+
+    const STRIP_PAGE: &[u8] = &[0x06, 0x01, 0xFF, 0x09, 0x01, 0xA1, 0x01];
+    const OTHER_PAGE: &[u8] = &[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01];
+
+    #[test]
+    fn the_vendor_page_interface_wins_even_when_sysfs_lists_it_second() {
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        // As on the machine: the refusing interface is the one read_dir
+        // returns first, and the writable vendor collection comes after it.
+        plant_interface(&class, &dev, "hidraw6", 0xA21A, OTHER_PAGE);
+        let wanted = plant_interface(&class, &dev, "hidraw5", 0xA21A, STRIP_PAGE);
+        assert_eq!(
+            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            Some(wanted),
+            "the node whose feature reports the device answers"
+        );
+    }
+
+    #[test]
+    fn with_no_vendor_page_node_the_first_match_is_kept_as_before() {
+        // A generation whose descriptor differs must not be locked out by the
+        // new rule - it keeps exactly yesterday's behaviour.
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        let only = plant_interface(&class, &dev, "hidraw2", 0xBA51, OTHER_PAGE);
+        assert_eq!(
+            find_in_class(&class, &dev, DeviceKind::Logo).map(|(path, _)| path),
+            Some(only)
+        );
+        assert_eq!(find_in_class(&class, &dev, DeviceKind::Ring), None);
+    }
+
+    #[test]
+    fn the_strip_sequence_is_the_one_the_device_echoed_back() {
+        // Off at brightness 0 on a PH18-73, written to /dev/hidraw5 and read
+        // back as `00 08 05 00 05 00 40 01 ac` - the last report here,
+        // checksum included, is what the device stored.
+        let frames = strip_frames(darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(frames.len(), darfon::ZONES.len() * 4, "four reports per zone");
+        for (zone, frame) in frames.chunks(4).enumerate() {
+            let zone = darfon::ZONES[zone];
+            assert_eq!(frame[0][1], 0x08, "zone brightness first");
+            assert_eq!(frame[0][2], 0x00);
+            assert_eq!(frame[1][1], 0x14, "then the colour, in both slots");
+            assert_eq!(frame[2][1], 0x14);
+            // The checksum follows the zone: bytes 0..6 sum one higher per
+            // zone, so its complement is one lower.
+            assert_eq!(
+                frame[3],
+                [0x00, 0x08, 0x05, zone, 0x05, 0x00, 0x40, 0x01, 0xAC - zone]
+            );
+        }
+        // Every report carries the report ID the kernel wants as a leading 0.
+        assert!(frames.iter().all(|frame| frame[0] == 0x00));
+    }
+
+    #[test]
+    fn the_strip_effect_report_of_zone_zero_is_the_measured_bytes() {
+        let frames = strip_frames(darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(frames[3], [0x00, 0x08, 0x05, 0x00, 0x05, 0x00, 0x40, 0x01, 0xAC]);
     }
 }
