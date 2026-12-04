@@ -153,6 +153,7 @@ Legend: ✅ tested & working · 🟡 implemented, not tested (needs a tester) ·
 | AN517-41 | - | - | ✅ | ✅ | ❌ | - | ❌ |
 | PH16-71 | ✅ | 🟡 | ✅ | 🟡 | 🟡 | - | ❌ |
 | PH16-72 | ✅ | 🟡 | ✅ | 🟡 | 🟡 | 🟡 | 🧪 |
+| PH18-73 | ❌ | - | ✅ | 🟡 | ❌ | - | ❌ |
 | PH315-52 | ✅ | ✅ | ✅ | ✅ | 🟡 | - | ❌ |
 | PH315-53 | ✅ | ✅ | ✅ | ✅ | 🟡 | - | ❌ |
 | **PH315-54** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -180,6 +181,8 @@ Legend: ✅ tested & working · 🟡 implemented, not tested (needs a tester) ·
 > If your model is not listed, it may still work — the kernel module detects compatible WMI interfaces automatically. If it worked (or didn't) for you, please open an issue mentioning your model so we can update this table.
 
 > **Not yet confirmed (v0.3.12):** the PHN16-71 PWM (the kernel quirk now sets `predator_v4`/`pwm`, inferred from the PH16-71), the rear light bar and its extra effects on PH16-72/PH18-72, the animated effects of the Sunrex keyboard on the PT14-51 (the static colour and Off are confirmed), and the GPU mux switch were written from the official Windows app and have not been confirmed on real hardware. If you own one of these, a report in the issue tracker is what turns them into ✅.
+
+> **PH18-73 (issue #106):** this chassis has no facer quirk and no WMI lighting node, so its bar is the USB "Infinity Ring" (`0d62:a21a`) and its logo a second Darfon device (`0d62:a01a`) - which is why its Turbo and fan columns are ❌ rather than untested. Static and Off on the strip have been watched on the machine; the other eleven effects are confirmed accepted and echoed by the device but not seen as light. Its keyboard's per-zone colours, the WASD block, `milkyway` and `magkey` are not implemented. Evidence: `PH18-73-FINDINGS.md`.
 
 ### Fan control — three levels
 

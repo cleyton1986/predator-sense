@@ -1,0 +1,269 @@
+# PH18-73 findings — what this chassis's lighting actually is
+
+Evidence for the PH18-73 (Acer Predator Helios 18, 2025 generation) support
+patch. Everything below was measured on one real machine, or read out of the
+official Windows app and its drivers installed on that machine's Windows
+partition. Dates are the date of the measurement.
+
+The machine: DMI `product_name = Predator PH18-73`, `board_name = Vantage_ARX`,
+BIOS `V1.54`. Linux 6.18, `facer` **not loaded** (no quirk matches this
+chassis), so `/dev/acer-gkbbl-0` and `/dev/acer-lightbar-0` do not exist and no
+WMI lighting method is reachable. That is the whole reason a second transport
+is needed here: the bar on this chassis is not behind WMI at all.
+
+## 1. What the official app says this model has
+
+`PredatorSense 5.1.532.0` (`ULICTekInc.PredatorSenseforNotebook`) keeps one
+capability file per model, `app/win32/Predator/Predator <MODEL>.json`, and
+`assets/SupportedModel.txt` lists 24 models including `Predator PH18-73`. The
+PH18-73 file's `Lighting` section, verbatim:
+
+```json
+{
+  "keyboard": true,
+  "keyboard_device": "Helios_Vantage_ARX",
+  "magkey": true,
+  "infinitering": true,
+  "milkyway": true,
+  "mculogo": true,
+  "interactive": true,
+  "DynamicLighting": true
+}
+```
+
+The app turns each flag into a lighting page (`InfiniteRingConfig`,
+`MilkyWayConfig`, `McuLogoConfig`, `MagKeyConfig`, …), each naming a device and
+an index:
+
+| Flag | `LightingDeviceName` | `LIGHTING_DEVICE_INDEX` |
+|---|---|---|
+| `infinitering` | `AcerUSBInfiniteRing Device` | `INDEX_4` |
+| `milkyway` | `AcerUSBLightBar Device` | `INDEX_3` |
+| `mculogo` | `AcerUSBLogo Device` (`CoverLogo`) | `INDEX_2`/`INDEX_3` |
+| `magkey` | `MagKey` | — |
+
+and its own device enum (`LIGHTING_DEVICE`) numbers the lights:
+`GLOBAL=0, KEYBOARD=1, LIGHTBAR=2, LIGHTBAR_REAR=3, LOGO=4, KEYBOAR_LOGO=5,
+COVER_LOGO=6, MAG_KEY=7, INFINITERING=8, MILKYWAY=9, HIDALOGO=10, HIDCLOGO=11`.
+
+So the parity target for one chassis is **seven** lighting functions, not one.
+What this patch implements is the rear strip and the discovery fix that makes
+the cover logo reachable at all; §7 lists what is still open.
+
+## 2. The HID topology the machine actually presents
+
+```
+05af:867b  "ACER Keyboard"          4 interfaces: hidraw0 (433 B descriptor),
+                                    hidraw1 (34 B), hidraw2 (174 B),
+                                    hidraw3 (47 B, usage page 0xFF02)
+0d62:a21a  "Darfon InfiniteRing"    2 interfaces: 3-8:1.0 (31 B, page 0xFF01)
+                                    3-8:1.1 (292 B, standard collections)
+0d62:a01a  "Darfon Cover Logo"      3 interfaces: 3-9:1.0 (31 B, page 0xFF01)
+                                    3-9:1.1, 3-9:1.2 (292 B)
+```
+
+The strip's vendor collection is 31 bytes, decoded:
+
+```
+06 01 ff   Usage Page (0xFF01)      09 01   Usage (0x01)      a1 01  Collection (Application)
+15 00 26 ff 00  Logical 0..255      75 08 95 40  Report Size 8, Count 64
+09 20 81 02    Input  (64 bytes)    09 21 91 02  Output (64 bytes)
+09 22 95 08 b1 02                   Feature (8 bytes)
+```
+
+**Only the vendor interface takes a feature report.** Writing the same 9 bytes
+to each node of the same device, measured 2026-12-04:
+
+| node | product | interface | usage page | `HIDIOCSFEATURE` |
+|---|---|---|---|---|
+| hidraw5 | `a21a` | 0 | `0xFF01` | 9 (accepted) |
+| hidraw6 | `a21a` | 1 | other | **-1 (EINVAL)** |
+| hidraw9 | `a01a` | 0 | `0xFF01` | 9 (accepted) |
+| hidraw10, hidraw11 | `a01a` | 1, 2 | other | **-1 (EINVAL)** |
+
+and `ls -U /sys/class/hidraw` on this machine returns the **refusing** node of
+the strip first. A lookup that takes the first product match therefore opens a
+node on which every frame fails; that is what v0.4.8 does for `0d62` devices
+today, and the reason the strip and the cover logo are unlit rather than
+mis-controlled on this chassis.
+
+## 3. The two `0d62` devices are two device classes, not one
+
+`DarfonUSBController.dll` (from the 5.1.532 install,
+`DriverStore/FileRepository/predatorservice.inf_amd64_131eab804ec2e757/`)
+accepts its product ids in three separate checks, each guarding a different
+object constructor:
+
+| DLL site | products accepted | constructor it tail-calls |
+|---|---|---|
+| `0x180001220` | `A00A, A01A, BA51, A54A` | `0x180007f70` |
+| `0x180001400` | `A00A, A01A, A54A` | `0x180009a20` |
+| `0x1800015d0` | `A20A, A21A, A55A` | `0x18000b050` |
+
+The `a2xx` family is the strip, the `ba51/a00a/a01a/a54a` family the logo:
+different objects, different code paths, same vendor and same frame grammar.
+`0d62` was listed as one flat `LOGO_PRODUCTS` set before, which cannot tell
+them apart on a chassis that has both.
+
+## 4. The frame grammar, and the read-back that makes it checkable
+
+Feature reports are report id 0 plus 8 bytes; byte 7 is the complement of the
+sum of bytes 0..6 (the same rule the Sunrex keyboards of this generation use,
+and the sum wraps). The three reports that matter for the strip:
+
+```
+08 00 <zone> 05 <percent> <effect> 01 ck   zone brightness
+14 <zone> <slot> R G B 00 ck               the colour of a zone
+08 05 <zone> 05 <brightness> <effect> 01 ck  the effect that shows it
+```
+
+The strip **stores a slot per zone and answers `HIDIOCGFEATURE` with the last
+frame it accepted, checksum included.** That is what makes an assertion about
+this device possible without watching it: after writing
+`08 05 00 05 00 40 01 ac`, the node reads back
+`00 08 05 00 05 00 40 01 ac`; after the boot-time writer put zone `02` to the
+same effect it read back `00 08 05 02 05 00 40 01 aa` - the same frame, zone and
+checksum recomputed. A node that refuses the write never gets that far.
+
+Colour bytes are at indices 3, 4 and 5 as plain R, G, B. Established by
+elimination on this machine's keyboard of the same generation (255 at index 3
+gave red, index 4 green, index 5 blue, index 6 nothing at any value), and
+consistent with the vendor capture, whose cyan is `14 01 05 00 ae c7 02` sealed
+as `6e`. Scripts circulating elsewhere shift the triple one byte late, which
+makes red unreachable.
+
+A colour write alone cannot stop the strip: it runs an effect inside its own
+controller. The effect report can, and `08 05 <zone> 05 00 40 01` (brightness
+0, effect `0x40`) is what takes it dark and holds it dark.
+
+### The whole effect table, attested
+
+Because the device echoes what it stored, every effect id in the table was
+written and read back on the machine - 13 effects across 3 zones, **39 of 39
+pairs accepted and echoed byte-for-byte** (run 2026-12-04 as root on that
+box; the JSON is in the PR discussion):
+
+| effect | id | zone 0 stored frame |
+|---|---|---|
+| Static | `0x00` | `08 05 00 05 00 00 01 ec` |
+| Breathing | `0x01` | `08 05 00 05 00 01 01 eb` |
+| Wave | `0x02` | `08 05 00 05 00 02 01 ea` |
+| Snake | `0x03` | `08 05 00 05 00 03 01 e9` |
+| Ripple | `0x04` | `08 05 00 05 00 04 01 e8` |
+| Neon | `0x05` | `08 05 00 05 00 05 01 e7` |
+| Lightning | `0x07` | `08 05 00 05 00 07 01 e5` |
+| Rainbow | `0x13` | `08 05 00 05 00 13 01 d9` |
+| Stack | `0x16` | `08 05 00 05 00 16 01 d6` |
+| MotionPoint | `0x17` | `08 05 00 05 00 17 01 d5` |
+| SnakeRainbow | `0x1A` | `08 05 00 05 00 1a 01 d2` |
+| ZoomIn | `0x1B` | `08 05 00 05 00 1b 01 d1` |
+| Off | `0x40` | `08 05 00 05 00 40 01 ac` |
+
+What that proves is acceptance and storage, not appearance: only `Static` and
+`Off` have been watched as light. A frame the device refuses is not part of
+this - the same bytes on the non-vendor interface return `EINVAL` instead, which
+is how the two are told apart.
+
+The same check on the cover logo: the four-report sequence `magic_rgb` already
+builds (`B1…`, `08 02…`, `14 …` colour, `08 00 …` effect) is accepted
+(`rc=9`) by the logo's vendor interface, so fixing the interface choice is what
+makes the existing logo path work on this chassis rather than a new protocol.
+
+## 5. The effect numbering is the app's own `SupportedEffect`
+
+The two codes that visibly changed the strip - `0x00` (single colour) and
+`0x40` (stopped) - match the effect enum in the 5.1.532 Electron bundle:
+
+```
+STATIC=0  BREATHING=1  WAVE=2  SNAKE=3  RIPPLE=4  NEON=5  RAIN_DROP=6
+LIGHTNING=7  SPOT=8  STAR=9  FIREBALL=10  SNOW=11  HEARTBEAT=12
+SHIFTING=13  ZOOM=14  METEOR=15  TWINKLING=16  MUSIC=17  SCREEN=18
+RAINBOW=19  SLASH=20  BLASTING=21  STACK=22  MOTION_POINT=23  DAZZLING=24
+MATRIX=25  SNAKE_RAINBOW=26  ZOOM_IN=27  DYNAMIC_LIGHTING=28  SWIPING=29
+RACING=30  SPROUTING=31  DISCO=32  PINGPONG=33  LIGHT_SHOW=34  PULSAR_DEMO=35
+ROWWAVE=36      MAG_OFF=64  MAG_STATIC=65  MAG_BREATHING=66  MAG_WAVE=67
+MAG_SNAKE=68  MAG_NEON=69  MAG_SPOT=70 …
+```
+
+This is *not* the WMI light bar's numbering (`hardware::light_bar`'s
+`0x00..0x0D` with `0xFF` for solid), which is a different firmware's table:
+`0x06` means `RAIN_DROP` here and Scanner there. Two consequences in the code:
+the strip's modes go through `darfon::StripEffect`, and the app's `Strobe` and
+`Scanner` are **not offered** on a strip chassis at all, because this
+numbering has no spelling for them.
+
+The `MAG_*` half of the same enum is what `magic_rgb::KeyboardEffect` already
+sends for the keyboard (`0x40..0x51`) - an independent confirmation that the
+numbering in that module was read correctly.
+
+## 6. What the patch does
+
+1. **`protocol/src/darfon.rs`** (new): the two product classes, the vendor
+   usage page `0xFF01`, the three frame builders, the effect numbering, the
+   zone sequence and the read-back comparison. In `protocol` rather than the
+   GUI because the hotkey service has to send the same bytes at login and on
+   resume and cannot reach the GUI crate.
+2. **`magic_rgb`**: `DeviceKind::Ring` as a third device; the vendor-interface
+   preference, which was already the rule for the keyboard, applied to both
+   Darfon kinds (with the old first-match behaviour kept as the fallback, so an
+   unlisted generation is untouched); `set_strip`, `is_ring_available` and
+   `strip_state`.
+3. **`light_bar`**: a `Transport` (`Zones`/`Wmi`/`UsbStrip`) instead of one WMI
+   node check. The Light bar page reaches the strip on a chassis with no
+   `/dev/acer-gkbbl-0` at all. `Off` on the strip is its own `MAG_OFF` frame
+   rather than Static-at-zero, which is the WMI firmware's trick and does not
+   stop an animation here.
+4. **`hotkey`**: the strip is replayed from the app's config record at login
+   and on resume, with the same retry ladder the other restores use.
+5. **`--diagnose-lighting`**: the Darfon interfaces are named, and the report
+   says which node takes a feature report and which would refuse one, so a
+   pasted report answers the question instead of just listing descriptors.
+
+Tests: 20 new cells (frame bytes, the read-back rule, the product split, a
+planted sysfs topology where the refusing interface is listed first, the
+mode-name table the daemon and the page must agree on, the strip's mode list,
+the config record parse). The two `Off` behaviours - WMI rewriting it to Static,
+the strip keeping its own code - are pinned against each other so neither can
+be "fixed" into the other's chassis by accident.
+
+Measured on the same machine, tag `v0.4.8-preview` before the patch and after
+it:
+
+| crate | before | after |
+|---|---|---|
+| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1232 passed, 1 failed, 9 ignored |
+| `predator-sense-protocol` | (not run separately) | 128 passed, 0 failed |
+| `predator-sense-installer` | (not run separately) | 156 passed, 0 failed |
+
+The one failure is the same cell in both runs -
+`ui::lighting::columns::tests::two_columns_take_the_mockups_widths`, a
+GTK-layout width assertion unrelated to lighting hardware, already red on the
+untouched tag on this machine (GTK 4.24.1, libadwaita 1.10.0). +11 cells in the
+GUI crate is exactly the cells this change adds there.
+
+## 7. Open for PH18-73 parity
+
+Measured enough to know what is missing, not implemented:
+
+- **Keyboard zones and the WASD block.** The app's own record for this chassis
+  addresses a `05af:867b` keyboard across interfaces 0 and 3, with the WASD
+  block as its own zone (`0x4F`) on interface 3 and its own brightness (the
+  vendor default there is `0x32`, which is why that block reads dimmer than the
+  rest at the same colour). `magic_rgb` reaches the keyboard's vendor interface
+  already; per-zone colour and that WASD sequence are not in it.
+- **`milkyway`** (`AcerUSBLightBar Device`, index 3) and **`magkey`**: present
+  in the model file. Which physical light `milkyway` is on this chassis has not
+  been told apart from the ring; it may be the same `a21a` device under another
+  index rather than a third one. Needs the DLL's index handling read, not
+  guessed.
+- **`interactive` / `DynamicLighting`**: the app's audio/screen-driven modes.
+- **Speed.** The strip's effect report carries zone, brightness and effect
+  only; there is no speed field in the frames measured here. The Light bar
+  page's speed control therefore does nothing on this chassis. Left visible
+  rather than faked; a real fix is a UI decision, not a byte.
+- **Turbo, fan RPM, fan profiles, CoolBoost**: there is no facer quirk for this
+  board (`kernel/facer.c` knows `PHN18-71`, `PH18-71`, `PH16-72`), so none of
+  the WMI paths exist here at all. A kernel quirk is a separate change from
+  this one.
+- Which of the two colour slots (`0x00`, `0x05`) the strip renders: both are
+  written, because a read-back cannot say which one is showing.
