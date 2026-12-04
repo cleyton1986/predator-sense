@@ -3,6 +3,7 @@ use crate::process::{process_running, spawn_reaped};
 use crate::i18n::Language;
 use crate::AppResult;
 use predator_sense_protocol::battery;
+use predator_sense_protocol::darfon;
 use predator_sense_protocol::helper::Action as HelperAction;
 use predator_sense_protocol::sunrex;
 use predator_sense_protocol::temp_limit;
@@ -101,6 +102,31 @@ struct Config {
     /// whose keyboard forgets it at power-off (issue #76).
     #[serde(default)]
     magic_rgb_keyboard: Option<SavedMagicKeyboard>,
+    /// The GUI's record of what the chassis light bar shows (`light_bar`).
+    /// Replayed here for a chassis whose bar is the USB strip: it runs its own
+    /// boot animation until an effect frame tells it otherwise, and at login
+    /// the GUI is not necessarily running (issue #106). A chassis whose bar is
+    /// the WMI node has no strip to find, so this does nothing there.
+    #[serde(default)]
+    light_bar: Option<SavedLightBar>,
+}
+
+/// The fields of the GUI's `LightBarState` the replay needs. The mode stays a
+/// string: [`darfon::effect_named`] turns it into the strip's numbering, and a
+/// mode that grammar cannot spell replays nothing rather than a frame the
+/// device would only store.
+#[derive(Debug, Default, Deserialize)]
+struct SavedLightBar {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    brightness: u8,
+    #[serde(default)]
+    red: u8,
+    #[serde(default)]
+    green: u8,
+    #[serde(default)]
+    blue: u8,
 }
 
 /// The fields of the GUI's `MagicRgbKeyboardState` the replay needs. The
@@ -137,6 +163,7 @@ impl Default for Config {
             predator_key_action: default_predator_key_action(),
             predator_key_command: String::new(),
             magic_rgb_keyboard: None,
+            light_bar: None,
         }
     }
 }
@@ -346,6 +373,7 @@ pub(crate) fn run() -> AppResult {
 
     restore_lighting_with_retries(&config_path, &mut logger);
     reapply_sunrex_keyboard(&config_path, &mut logger);
+    reapply_darfon_strip(&config_path, &mut logger);
 
     // Not an error on its own: the mode key below is an independent report
     // source on an entirely different device, and a model whose keyboard is
@@ -515,6 +543,7 @@ pub(crate) fn run() -> AppResult {
             reapply_temp_limit(&mut logger);
             restore_lighting_with_retries(&config_path, &mut logger);
             reapply_sunrex_keyboard(&config_path, &mut logger);
+            reapply_darfon_strip(&config_path, &mut logger);
         }
         last_suspend_offset = current_suspend_offset;
 
@@ -2193,6 +2222,111 @@ fn reapply_sunrex_keyboard(config_path: &Path, logger: &mut Logger) {
     ));
 }
 
+/// The vendor-collection hidraw node (usage page `0xFF01`) of the Darfon rear
+/// strip. Like the Sunrex keyboard, these devices expose several interfaces
+/// and only the vendor collection takes a feature report: measured on a
+/// PH18-73 on 2026-12-04, the strip's interface 0 answers `HIDIOCSFEATURE`
+/// with the report length while its interface 1 - the one sysfs lists first -
+/// answers `EINVAL` for the same bytes. `None` on a chassis with no strip.
+fn find_darfon_ring() -> Option<PathBuf> {
+    let mut nodes: Vec<_> = fs::read_dir("/sys/class/hidraw")
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let device = entry.path().join("device");
+            let is_strip = fs::read_to_string(device.join("uevent"))
+                .ok()
+                .and_then(|uevent| sunrex::parse_hid_id(&uevent))
+                .is_some_and(|(vendor, product)| {
+                    vendor == darfon::VENDOR && darfon::RING_PRODUCTS.contains(&product)
+                });
+            is_strip
+                && fs::read(device.join("report_descriptor"))
+                    .ok()
+                    .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor))
+                    == Some(darfon::VENDOR_USAGE_PAGE)
+        })
+        .map(|entry| PathBuf::from("/dev").join(entry.file_name()))
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+/// One strip setting on the wire: the reports of [`darfon::strip_command`],
+/// each behind the report ID the kernel wants, spaced as the keyboard's
+/// sequences are. Cost per replay: twelve 9-byte feature reports and eleven
+/// 15 ms gaps, so about 0.17 s.
+fn send_strip_frames(
+    node: &Path,
+    effect: darfon::StripEffect,
+    brightness: u8,
+    color: (u8, u8, u8),
+) -> AppResult {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+        .map_err(|error| format!("não foi possível abrir {}: {error}", node.display()))?;
+    let frames = darfon::strip_command(effect, brightness, color);
+    for (index, content) in frames.iter().enumerate() {
+        let mut report = vec![0u8; darfon::WIRE_LEN];
+        report[1..].copy_from_slice(content);
+        set_feature(&file, &mut report)
+            .map_err(|error| format!("escrita em {} falhou: {error}", node.display()))?;
+        if index + 1 < frames.len() {
+            std::thread::sleep(sunrex::REPORT_GAP);
+        }
+    }
+    Ok(())
+}
+
+/// Puts the saved look back on the USB strip at login and on resume, from the
+/// GUI's record. This is the light that keeps cycling from boot until an
+/// effect frame stops it - a colour write cannot do it - so a chassis whose
+/// user switched the strip off would otherwise start animating again on every
+/// boot (issue #106). Nothing happens where there is no strip or no record,
+/// and a failed write is retried like the other restores.
+fn reapply_darfon_strip(config_path: &Path, logger: &mut Logger) {
+    let config = load_config(config_path);
+    let Some(saved) = config.light_bar.as_ref() else {
+        return;
+    };
+    let Some(effect) = darfon::effect_named(&saved.mode) else {
+        logger.debug(format!(
+            "Faixa USB: o modo {} não tem gravação na faixa; nada a restaurar",
+            saved.mode
+        ));
+        return;
+    };
+    let Some(node) = find_darfon_ring() else {
+        logger.debug("Faixa USB (Darfon série a2xx) não encontrada; nada a restaurar");
+        return;
+    };
+    let color = (saved.red, saved.green, saved.blue);
+    let mut last_error = None;
+    for delay in timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_secs(delay));
+        }
+        match send_strip_frames(&node, effect, saved.brightness, color) {
+            Ok(()) => {
+                logger.info(format!(
+                    "Faixa restaurada ({}) via {}",
+                    effect.vendor_name(),
+                    node.display()
+                ));
+                return;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    logger.error(format!(
+        "Restauração da faixa falhou após {} tentativas: {}",
+        timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS.len(),
+        last_error.unwrap_or_else(|| "erro desconhecido".into())
+    ));
+}
+
 fn suspend_offset() -> f64 {
     clock_seconds(libc::CLOCK_BOOTTIME)
         .zip(clock_seconds(libc::CLOCK_MONOTONIC))
@@ -2880,5 +3014,39 @@ mod tests {
                 "{}",
             ]
         );
+    }
+
+    // The USB strip of a PH18-73: what the daemon replays at login and on
+    // resume, read from the GUI's own config record.
+
+    #[test]
+    fn the_strips_saved_look_reads_back_from_the_apps_config() {
+        let config: Config = serde_json::from_str(
+            r#"{"light_bar": {"mode": "Off", "brightness": 0, "red": 0, "green": 0, "blue": 0}}"#,
+        )
+        .unwrap();
+        let saved = config.light_bar.expect("the bar record the page writes");
+        assert_eq!(
+            darfon::effect_named(&saved.mode),
+            Some(darfon::StripEffect::Off),
+            "the record the Lighting page writes is the one login replays"
+        );
+        assert_eq!(saved.brightness, 0);
+    }
+
+    #[test]
+    fn a_chassis_with_no_bar_record_replays_nothing() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.light_bar.is_none());
+    }
+
+    #[test]
+    fn a_saved_mode_the_strip_cannot_spell_is_not_replayed() {
+        // `Strobe` is a WMI-bar mode with no id in the strip's numbering;
+        // sending it would put a frame the device stores and never shows.
+        let config: Config =
+            serde_json::from_str(r#"{"light_bar": {"mode": "Strobe"}}"#).unwrap();
+        let saved = config.light_bar.unwrap();
+        assert_eq!(darfon::effect_named(&saved.mode), None);
     }
 }
