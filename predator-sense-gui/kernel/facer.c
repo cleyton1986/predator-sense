@@ -702,6 +702,42 @@ static struct quirk_entry quirk_acer_predator_phn16_73 = {
 	.four_zone_kb = 1,
 };
 
+/*
+ * PH18-73 (Helios 18, board Vantage_ARX): the same 2025 `_ARX` generation as
+ * the PHN16-73 (Macan_ARX) entry above. The official app keeps a capability
+ * file per model, and its PH18-73 one declares
+ * `keyboard_device: Helios_Vantage_ARX` with
+ * `Lighting: {keyboard, magkey, infinitering, milkyway, mculogo, interactive,
+ * DynamicLighting}`.
+ *
+ * Measured on a PH18-73 (BIOS V1.54) on 2026-12-04: mainline acer-wmi already
+ * binds this board - it exposes the `acer` hwmon with `fan1_input`/`fan2_input`
+ * and `/sys/firmware/acpi/platform_profile` with all five profiles - and the
+ * WMID_GUID4 get-gaming-kb-backlight method answers with a real payload (a
+ * third-party driver on that machine reads `0,0,1,0,0,174,199` and
+ * `00aec7,00aec7,00aec7,000000,1` out of it). What this chassis lacks is the
+ * `/dev/acer-gkbbl-0` node this quirk creates, and a *writable* `turbo_state`:
+ * mainline only offers a read-only `…/acer-wmi/turbo_sense/turbo_state`
+ * (mode 0444).
+ *
+ * Deliberately no `.lightbar_zones` and no `.lightbar_erm2`: the rear light on
+ * this chassis is not behind WMI at all, it is the USB strip `0d62:a21a`, which
+ * userspace drives through `hardware::light_bar`'s UsbStrip transport.
+ *
+ * EXPERIMENTAL on this exact model: turbo, PWM fan control and the four-zone
+ * payload format are taken from the PHN16-73 sibling plus the live read of the
+ * method above. The methods exist here; none of them has been watched working
+ * on hardware yet.
+ */
+static struct quirk_entry quirk_acer_predator_ph18_73 = {
+	.turbo = 1,
+	.cpu_fans = 1,
+	.gpu_fans = 1,
+	.predator_v4 = 1,
+	.pwm = 1,
+	.four_zone_kb = 1,
+};
+
 static struct quirk_entry quirk_acer_predator_phn18_71 = {
 	.turbo = 1,
 	.cpu_fans = 1,
@@ -1300,6 +1336,15 @@ static const struct dmi_system_id acer_quirks[] __initconst = {
 			DMI_MATCH(DMI_PRODUCT_NAME, "Predator PHN16-73"),
 		},
 		.driver_data = &quirk_acer_predator_phn16_73,
+	},
+	{
+		.callback = dmi_matched,
+		.ident = "Acer Predator PH18-73",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Acer"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "Predator PH18-73"),
+		},
+		.driver_data = &quirk_acer_predator_ph18_73,
 	},
 	{
 		.callback = dmi_matched,
