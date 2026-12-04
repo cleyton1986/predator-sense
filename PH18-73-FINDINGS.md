@@ -777,3 +777,46 @@ assertions failed, on code that passes 3/3 once serialized. They now share a
 assertion, so its restore path never ran and the strip was left showing the
 effect under test (fixed by re-running the pair, which ends by restoring, and
 then putting the box back through its own service).
+
+## 14. Two operational findings from running the app on this chassis (2026-12-04 23:4x)
+
+Not lighting-protocol, but they decide whether a PH18-73 owner can use the app
+at all, and both were measured rather than guessed.
+
+1. **The profile poll hot-spins when the profile device is absent.** With the
+   Acer `sysfs` providers turned off for a clean lighting test
+   (`linuwu_sense.service`, `acer-rgb.service` stopped; `platform_profile`
+   gone), the GUI burned **65 % CPU** with the main thread in state `R` and the
+   window unresponsive, and `strace` showed the loop: repeated
+   `read(fd, "balance_performance\n", 4096)` / `read(fd, "", 4076)` on the same
+   descriptor, no sleep, no backoff. Restoring `linuwu_sense.service` dropped
+   the same process to **0.5-1.5 %** and the window answered again. On a
+   PH18-73 there is no facer quirk, so whether those files exist depends on a
+   third-party driver being installed - exactly the population this issue is
+   about. The fix is a bound on the poll (sleep/backoff when the read fails or
+   returns nothing), not a device requirement. Reproduce: `systemctl stop
+   linuwu_sense.service` while the app runs, watch `%CPU` and
+   `strace -f -e trace=read -p <pid>`.
+2. **`minimize_on_close=true` makes the app unreachable on GNOME/Wayland.**
+   Closing the window hides it and starts the tray child (`[tray] processo Rust
+   iniciado` twice in the journal, 24 s apart); with no appindicator tray in
+   the session there is nothing to click, and launching again from the
+   application menu shows nothing, which reads exactly like a hang. The two
+   states are easy to confuse with (1), and the run that looked hung had
+   actually done both. For a test session set
+   `"minimize_on_close": false` in `~/.config/predator-sense/config.json`, and
+   note that the tray binary is resolved by the absolute constant
+   `path::TRAY` = `/opt/predator-sense/predator-sense-tray`, so a source run
+   always drives the *installed* tray/helper, not its own.
+
+Also measured here, as a limitation of my own testing rather than of the app:
+this build maps no main window over plain X11 on this machine - not under
+`Xvfb` (with `GSK_RENDERER=cairo`), not through an X11-forwarded ssh session -
+while it maps normally on the Wayland session. The process starts, holds ~93 MB
+and idles at ~1 %, and only GTK's 1x1 utility windows appear. So headless
+click-through testing is not available to me on this box, and the interaction
+evidence in this lane is of two kinds: unit cells over the control model, and
+**what the device says it stored** after a human click (`strip-read.py`,
+`HIDIOCGFEATURE` on the vendor interface, which answers with the last accepted
+frame including the checksum - and skips the non-vendor interface, which
+returns `EINVAL`).
