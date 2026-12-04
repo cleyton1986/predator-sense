@@ -329,6 +329,8 @@ Measured enough to know what is missing, not implemented:
   what). Not implemented here on purpose: the cover logo does not echo an
   output report, so a frame built from that partial layout could not be
   attested, only watched for, and the machine's ring already moves without it.
+- **Keyboard interface split (§16).** The keyboard's colour reports go to interface 0 and its headers/brightness/WASD block to interface 3; the app writes everything to interface 3, so only WASD moves. Diagnosed with the working recipe recorded in §16, not fixed - it changes every model sharing that writer and has no readback channel.
+- **Cover logo brightness (§15).** The class's frames carry no percent field, so the page's logo brightness control writes nothing.
 - **Speed.** The strip's effect report carries zone, brightness and effect
   only; there is no speed field in the frames measured here. The Light bar
   page's speed control therefore does nothing on this chassis. Left visible
@@ -880,3 +882,40 @@ own lid logo is the natural first check, and until then the change is labelled
 transcribed rather than verified. The three-lamp addressing also means a
 per-lamp colour UI is possible for this light (the official profile already
 describes three differently coloured LEDs) - deliberately not built here.
+
+## 16. Why the keyboard changes only the WASD block (diagnosed, not fixed)
+
+Reported from the UI pass and reproduced in the plumbing: on this chassis the
+app writes its keyboard sequence to **`/dev/hidraw3`**, and the only keys that
+move are WASD.
+
+The keyboard `05af:867b` exposes four HID interfaces; interface 3 is the one
+whose report descriptor carries the Sunrex vendor usage page `0xFF02`, so the
+app's vendor-interface preference (`magic_rgb::find_in_class`) selects it -
+correctly, for the reports that live there. But the sequence that is known to
+work on this machine (`/usr/local/bin/acer-rgb`, written from measurements on
+this box) splits the reports across two interfaces:
+
+| interface | reports it receives |
+|---|---|
+| 0 | `14 01 00 R G B`, `14 01 05 R G B`, `08 05 01 05 64 00 01`, `08 00 01 05 64 00 01` — the panel colours and the effect |
+| 3 | `88 <brightness>`, `B1`, `08 02 …`, `08 02 01 0A 32`, `14 00 00 R G B` — headers, brightness and the WASD block |
+
+So the app sends the *whole* pipeline to interface 3, which is exactly the
+interface that owns brightness, the headers and the WASD zone: the WASD block
+answers and the rest of the keyboard does not. The two header reports the app
+sends first (`00 B1 … 4E`, `08 02 … F5`) are iface-3 reports, which is why they
+look harmless there.
+
+**No attestation here either**: `HIDIOCGFEATURE` on `hidraw3` answers
+`88 00 01 0a 32 00 00 00`, unchanged by any write, so a keyboard fix cannot be
+verified by reading the device the way the ring can.
+
+Left as a separate lane on purpose. Getting it right means deciding, from
+`SunrexUSBKeyboard.dll`'s `867b` class, which report belongs to which interface
+for each generation (the `766A`-`766E` family that this path also serves is
+already documented in the code as a different wire format), and it changes
+behaviour for every model that shares the keyboard writer - while the only
+remaining evidence source is someone's eyes on a keyboard. Named here with the
+working recipe's frames so that lane can start from the bytes rather than from
+a guess.
