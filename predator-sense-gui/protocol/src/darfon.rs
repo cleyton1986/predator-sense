@@ -74,6 +74,16 @@ pub const ZONES: [u8; 3] = [0x00, 0x01, 0x02];
 
 /// Byte 7 of every frame: the complement of the sum of bytes 0..6, the same
 /// rule the Sunrex keyboards of this generation use.
+///
+/// Not the rule the Windows driver uses. Its own frames (see
+/// `PH18-73-FINDINGS.md` §12) compute the complement over bytes 0..6 with the
+/// *brightness byte excluded*, and address the ring with slot `0x01` where the
+/// frames here - and the ones observed working on the machine - use `0x05`.
+/// The two rules coincide whenever brightness is 0, which is every `Off` frame
+/// in this module, and the device stores and acts on both kinds: it does not
+/// verify the checksum. Changing these frames to the driver's byte-exact form
+/// would be defensible on provenance alone, but it has not been run on
+/// hardware, so what is shipped stays what was watched working.
 pub fn checksum(head: &[u8; 7]) -> u8 {
     !head.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte))
 }

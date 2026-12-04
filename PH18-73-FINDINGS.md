@@ -420,13 +420,18 @@ CreateRGBController_AcerUSBKeyboardClassInstance
 and its class-selection checks line up with them. Two things fall out that
 neither the app bundle nor the profile file gives:
 
-- **The light bar and the infinity ring are one class, one chip.** The class
-  entered from the product check accepting `A20A/A21A/A55A` (constructor
-  `0x18000b050`) references *both* `acer Lightbar Device` and
-  `acer InfiniteRing Device`, and registers effects for both. So `milkyway`
-  (front bar) and `infinitering` (rear ring) are two logical lights on the
-  same `0d62:a21a` device - which is why `lamp_count` there is 36 and why one
-  interface cannot be "the ring" by itself.
+- **Four controller classes, not three, and one address range is not one
+  class.** Each class registers its own device-name string, and the anchors
+  are separate: `acer Keyboard Device` at `0x180007fd3`, `acer Logo Device`
+  at `0x180009a83`, `acer Lightbar Device` at `0x18000b0b3`, `acer
+  InfiniteRing Device` at `0x18000cfe3`. (An earlier pass of this write-up
+  claimed the light bar and the ring shared one class because a
+  boundary-free scan lumped `0x18000b050`-`0x18000d400` together; the anchors
+  above are the correction.) The three product-id checks in the factory map
+  to the first three constructors (`0x180007f70`, `0x180009a20`,
+  `0x18000b050`), so the ring's class is reached by a discriminator other
+  than the product id - most plausibly the interface or report descriptor,
+  which this pass did not pin down.
 - **Transports split by purpose.** The class calls `hid_send_feature_report`
   (34 call sites through the hidapi import at `0x180011200`) for mode and
   colour, and `hid_write` (6 sites at `0x180011210`) with a length of
@@ -473,3 +478,71 @@ numberings already exist for the same names, and only two codes have been
 seen to do anything on the wire. The per-lamp output report is where the real
 feature lives, and reaching it means tracing one of these registration
 records through to the `hid_write` buffer.
+
+## 12. The frames the driver actually sends, and its checksum rule
+
+Frame builders were located by walking `objdump` output for stores that
+assemble a stack buffer handed to `hid_send_feature_report` (the third
+argument is `rdx`, the length `r8d = 9`), then grouping the stores by their
+`[rbp-off]` offsets. Three complete constant frames fall out, with the
+variable bytes (effect, colour, brightness) shown as they were stored:
+
+```
+08 00 01 01 32 01 00 f4     light bar class   (builder near 0x1800022f0)
+08 05 01 01 32 01 00 ef     infinity-ring class (builder near 0x180002960)
+08 00 01 05 00 01 00 f5     logo class
+```
+
+So the grammar this repository's `magic_rgb` uses is confirmed against the
+driver: command `0x08`, a sub-command byte, a **zone** byte, a **slot** byte of
+`0x05`, then value bytes and a trailing checksum. The ring is addressed as
+zone `0x01`, and the driver's own brightness constant is `0x32` (50).
+
+**The checksum rule is not the one the userspace code uses.** For the two
+frames above:
+
+```
+frame  bytes 0..6 summed : 0x3d -> ~ = 0xc2 ; driver sends 0xf4   (+0x32)
+frame  bytes 0..6 summed : 0x42 -> ~ = 0xbd ; driver sends 0xef   (+0x32)
+```
+
+The `+0x32` is exactly byte 4, the brightness. In other words the driver
+computes the complement of the sum **of every byte except the brightness
+byte**, while `magic_rgb::keyboard_reports`/`logo_reports` and this branch's
+`darfon::checksum` include it. The two laws coincide when brightness is 0 -
+which is why the `Off` frames measured in §4 (`08 05 02 05 00 40 01 aa`) are
+identical under both - and disagree for any lit setting.
+
+What the machine says about that: it accepted and stored both kinds. Our
+frames, with the brightness folded into the sum, lit the ring and stopped its
+animation; the driver's frames, with brightness excluded, are what the
+official software sends at brightness 50. So the checksum is not verified by
+the device - the same property this repository already notes for the Chicony
+controller ("the firmware does not check it, but Acer's software always sends
+it"). The safe reading is that a byte-exact driver frame is the better thing
+to imitate, and that neither law can be justified from device behaviour.
+
+Also visible in the ring builder: the 64-byte output report is filled from
+registers with a computed delay between reports (`imul …,0x3b9aca00` -
+nanoseconds - around the call at `0x180002a2d`), i.e. the animation really is
+a host-timed per-lamp stream, and there is no constant frame to copy for it.
+
+### What each class knows, from its own code window
+
+Names registered inside the address window of each class (windows are taken
+around the class's device-name anchor, so a name that bleeds across a window
+edge is an artefact of the split, not a claim about that device):
+
+| class | anchor | effect names in its window |
+|---|---|---|
+| Keyboard | `0x180007fd3` | STATIC, OFF, BREATHING, WAVE, SNAKE, RIPPLE, NEON, RAINDROP, LIGHTNING, SPOT, STAR |
+| Logo | `0x180009a83` | OFF, STATIC, BREATHING, SNAKE, WAVE, NEON, SWIPING |
+| Light bar | `0x18000b0b3` | OFF, STATIC, BREATHING, SNAKE, ROWWAVE, RACING, RIPPLE, SWIPING, RAINDROP, FIREBALL |
+| Infinity ring | `0x18000cfe3` | the above plus SPROUTING, DISCO, DAZZLING, PINGPONG |
+
+The ring's class knows **14** effect names while the app's runtime inventory
+of this machine advertised **5** for it (Dazzling, Firework, Garden, RowWave,
+Off). `Firework` and `Garden` appear nowhere in this DLL, so they are
+service-level labels mapped onto something in the list above rather than
+driver effects - one more reason not to equate the app's UI vocabulary with
+the wire.
