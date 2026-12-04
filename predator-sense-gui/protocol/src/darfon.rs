@@ -61,9 +61,15 @@ pub const WIRE_LEN: usize = FEATURE_LEN + 1;
 /// zones, and the device stores one slot per zone.
 pub const ZONE_SLOT: u8 = 0x05;
 
-/// The strip's zones on the PH18-73: measured by writing an address and
-/// reading the slot back. Three of them exist; which physical segment each
-/// one is has not been told apart by eye, so the app addresses all three.
+/// The ring's zones on the PH18-73: the slots known to affect the visible
+/// light. Writing every candidate slot shows the controller accepting nine
+/// of them - `0x00`-`0x07` plus `0x4F`, each in its own place, measured
+/// 2026-12-04 - but acceptance and storage are not appearance: which of those
+/// slots are further segments of this ring, another light on the same chip, or
+/// nothing physical at all has not been read off the machine. Until someone
+/// does, only the three known to light are written - leaving a segment dark is
+/// a visible bug, but writing a slot that belongs to a different device is
+/// worse.
 pub const ZONES: [u8; 3] = [0x00, 0x01, 0x02];
 
 /// Byte 7 of every frame: the complement of the sum of bytes 0..6, the same

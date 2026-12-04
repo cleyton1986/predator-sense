@@ -320,3 +320,27 @@ change of ours installed:
   (`asense_rgb`: `61EF69EA…`, `79772EC5…`, `7A4DDFE7…`; and `linuwu_sense`).
   Anyone testing facer on this machine has to mask them first - they will not
   share those GUIDs quietly.
+
+## 9. Slot census on the two devices (2026-12-04 21:3x)
+
+Writing an effect frame for every candidate slot on the ring's writable
+interface, and reading back after each:
+
+| device | slots accepted | does `HIDIOCGFEATURE` echo the frame? |
+|---|---|---|
+| `0d62:a21a` (ring) | `0x00`-`0x07` and `0x4F`, each stored separately (`08 05 <slot> 05 64 00 01 ck` came back with the slot byte and its own checksum) | **yes** |
+| `0d62:a01a` (logo) | the writes are accepted (`rc=9`) | **no** - it answers `88 00 <n> 05 ff 00 01 00`, a different report that lags the writes in pairs |
+
+Two things follow, and the first is an open question rather than a finding:
+
+- The ring's controller **accepts nine distinct slots**; the app currently
+  writes `0x00`-`0x02`, because those are the three the hand-written writer
+  used and the ones known to affect the visible ring. Whether the other slots
+  are further segments of the same ring, a different light on the same chip,
+  or address nothing physical has not been established - acceptance and
+  storage are not appearance. A colour-per-slot pattern on the real machine is
+  what decides it, and until someone reads it back `darfon::ZONES` stays at
+  the three known-good slots rather than guessing nine.
+- The logo device does **not** echo writes, so nothing in this branch relies
+  on a read-back there. `strip_state()` and the read-back rule are
+  ring-specific, and the module docs say so.
