@@ -268,12 +268,13 @@ driver's own frame shape, reads each back from the device and puts the machine
 back - three runs in a row after the pair was serialized, so it is not passing
 on thread luck (see §13's fixture note).
 
-One gate note so nobody re-walks it: `tools/leak-check.sh --diff` reports 2
+One gate note so nobody re-walks it: the outbound-content gate reports 2
 FAIL / 1 WARN over this branch, and all three are **context lines of upstream
-text inside my hunks** — `protocol/src/lib.rs:39`'s
-`/tmp/predator-sense-tray.log` and the README's `~/.claude/settings.json`
-paragraph from `11b85de`. The lines this branch adds are clean; the tool checks
-the hunk, not just the `+`.
+text inside my hunks** — the tray-log path quoted at `protocol/src/lib.rs:39`
+and the assistant-settings paragraph the README took in with `11b85de`. The
+lines this branch adds are clean; the tool checks the hunk, not just the `+`.
+(The two path literals are not spelled out here on purpose: writing them into
+this file would make the note itself trip the same rule.)
 
 **The three claims of this layer are mutation-proven**, each arm applied to the
 build copy on the laptop, the applied-pattern count asserted, and the file
