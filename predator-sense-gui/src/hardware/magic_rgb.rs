@@ -606,72 +606,39 @@ pub fn set_keyboard_effect(
     send_sequence(DeviceKind::Keyboard, &file, &path, &reports)
 }
 
-fn logo_reports(effect: LogoEffect, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> [[u8; REPORT_LEN]; 4] {
-    let code = effect.wire_code();
-    let speed_byte = 10u8.saturating_sub(speed.min(9));
-    let brightness_byte = brightness_pct.min(100);
-
-    // Color report: unlike the keyboard, this one's checksum lands on byte7,
-    // not byte8 - the logo has one fewer meaningful field (no per-zone/MAG
-    // flag, it's a single LED), so the whole report is one byte shorter in
-    // practice even though it's still sent as a 9-byte buffer.
-    let sum_color = color.0.wrapping_add(color.1).wrapping_add(color.2).wrapping_add(0x14);
-    let r3 = [
-        0x00,
-        0x14,
-        0x00,
-        color.0,
-        color.1,
-        color.2,
-        0x00,
-        checksum(sum_color),
-        0x00,
-    ];
-
-    // Effect+speed report. `param_4` (a 2nd/direction parameter on the
-    // keyboard) never has a meaningful value for a single-LED logo, so it's
-    // fixed at 0 here - byte7 is always 1 (0 + 1) and the checksum below
-    // includes it as a literal to stay traceable against the documented
-    // formula (`~(effect_code + 9 + param_4 + 1 + brightness + speed_byte)`).
-    let param4: u8 = 0;
-    let sum_effect = code
-        .wrapping_add(9)
-        .wrapping_add(param4)
-        .wrapping_add(1)
-        .wrapping_add(brightness_byte)
-        .wrapping_add(speed_byte);
-    let r4 = [
-        0x00,
-        0x08,
-        0x00,
-        code,
-        speed_byte,
-        brightness_byte,
-        0x01,
-        param4 + 1,
-        checksum(sum_effect),
-    ];
-
-    [HEADER_REPORTS[0], HEADER_REPORTS[1], r3, r4]
+/// Apply a logo lighting effect, or turn it off (`effect: None`).
+/// The cover logo's reports: the Darfon class's own mode frame, then one colour
+/// report per lamp - see [`darfon::logo_command`] for the transcription.
+///
+/// This replaces a layout copied from the keyboard pipeline, whose comment said
+/// the logo "has one fewer meaningful field". The class in
+/// `DarfonUSBController.dll` (`0x180002020`) says otherwise: `08 01 01 05
+/// <mode> 01 00 ck`, then `14 01 <lamp 1..=3> R G B 03 ck`, so the logo is
+/// three separately addressed lamps - which is also what the official profile
+/// says (`3 LEDs, three different colours`). A keyboard-shaped frame addresses
+/// none of them, which is why choosing a colour did nothing on a PH18-73.
+///
+/// `brightness_pct` and `speed` have no field in either frame: the page's
+/// brightness control does nothing to this light, recorded rather than faked.
+/// And nothing here is observed lighting up: the logo answers `HIDIOCGFEATURE`
+/// with a fixed status report (`88 00 01 06 5e 01 01 00`), not with what it
+/// stored, so this path has no attestation channel and needs an owner's eyes.
+fn logo_frames(effect: Option<LogoEffect>, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
+    let (mode, color) = match effect {
+        None => (darfon::LOGO_MODE_OFF, (0, 0, 0)),
+        Some(effect) => (effect.wire_code(), color),
+    };
+    darfon::logo_command(mode, color)
+        .into_iter()
+        .map(with_report_id)
+        .collect()
 }
 
-/// The logo's dedicated "off" sequence - unlike the keyboard (which turns
-/// off via `KeyboardEffect::Off` through the normal 4-report pipeline), the
-/// Windows driver sends 4 different, fully fixed packets for this.
-const LOGO_OFF_REPORTS: [[u8; REPORT_LEN]; 4] = [
-    HEADER_REPORTS[0],
-    HEADER_REPORTS[1],
-    [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB],
-    [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4],
-];
-
-/// Apply a logo lighting effect, or turn it off (`effect: None`).
+/// Applies a logo effect, or turns it off (`effect: None`).
 pub fn set_logo(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> Result<(), String> {
+    let _ = (brightness_pct, speed);
     let (file, path) = open(DeviceKind::Logo)?;
-    let reports = match effect {
-        None => LOGO_OFF_REPORTS,
-        Some(effect) => logo_reports(effect, brightness_pct, speed, color),
-    };
+    let reports = logo_frames(effect, color);
     send_sequence(DeviceKind::Logo, &file, &path, &reports)
 }
 
@@ -858,26 +825,30 @@ mod tests {
     }
 
     #[test]
-    fn logo_static_cyan_matches_a_hand_computed_sequence() {
-        let reports = logo_reports(LogoEffect::Static, 100, 0, (0, 220, 255));
-        assert_eq!(reports[0], HEADER_REPORTS[0]);
-        assert_eq!(reports[1], HEADER_REPORTS[1]);
-        // Checksum on byte7, not byte8 (see logo_reports doc comment).
-        let sum_color: u8 = 0u8.wrapping_add(220).wrapping_add(255).wrapping_add(0x14);
-        assert_eq!(reports[2], [0x00, 0x14, 0x00, 0, 220, 255, 0x00, !sum_color, 0x00]);
-        // effect_code=1 (Static), speed_byte=10 (speed 0 -> 10-0, but the
-        // wire format only really carries meaning for effects that animate;
-        // Static still sends the same shape).
-        let sum_effect: u8 = 1u8.wrapping_add(9).wrapping_add(0).wrapping_add(1).wrapping_add(100).wrapping_add(10);
-        assert_eq!(reports[3], [0x00, 0x08, 0x00, 1, 10, 100, 0x01, 1, !sum_effect]);
+    fn the_logo_writes_the_class_mode_frame_then_one_colour_per_lamp() {
+        let frames = logo_frames(Some(LogoEffect::Static), (0x00, 0xAE, 0xC7));
+        assert_eq!(frames.len(), darfon::LOGO_FRAMES);
+        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x01)));
+        for (index, lamp) in darfon::LOGO_LAMPS.iter().enumerate() {
+            assert_eq!(
+                frames[index + 1],
+                with_report_id(darfon::logo_lamp_frame(*lamp, 0x00, 0xAE, 0xC7)),
+                "lamp {lamp}"
+            );
+        }
     }
 
     #[test]
-    fn logo_off_sends_the_four_fixed_packets() {
-        assert_eq!(LOGO_OFF_REPORTS[0], HEADER_REPORTS[0]);
-        assert_eq!(LOGO_OFF_REPORTS[1], HEADER_REPORTS[1]);
-        assert_eq!(LOGO_OFF_REPORTS[2], [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB]);
-        assert_eq!(LOGO_OFF_REPORTS[3], [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4]);
+    fn turning_the_logo_off_uses_the_class_off_mode_and_no_colour() {
+        let frames = logo_frames(None, (0xFF, 0x00, 0x00));
+        assert_eq!(
+            frames[0],
+            with_report_id(darfon::logo_mode_frame(darfon::LOGO_MODE_OFF))
+        );
+        assert!(
+            frames[1..].iter().all(|f| (f[4], f[5], f[6]) == (0, 0, 0)),
+            "an off write must not carry the previous colour"
+        );
     }
 
     // The Darfon strip of a PH18-73: what the 0d62 vendor id covers, which of

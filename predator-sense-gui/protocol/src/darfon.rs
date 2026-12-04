@@ -351,6 +351,63 @@ pub fn driver_effect_frame(effect: StripEffect, brightness: u8) -> [u8; FEATURE_
     driver_effect_frame_id(effect.wire_id(), brightness)
 }
 
+/// The cover logo's separately addressed lamps. The profile that ships with
+/// the official app describes `AcerUSBLogo Device` as **three LEDs with three
+/// different colours**, and the logo class in the driver sends one colour
+/// report per lamp index - so one colour for the whole logo is the app's
+/// simplification, not the device's limit.
+pub const LOGO_LAMPS: [u8; 3] = [0x01, 0x02, 0x03];
+
+/// The mode byte the logo class registers for dark (`OFF` in
+/// [`LOGO_EFFECTS`]).
+pub const LOGO_MODE_OFF: u8 = 0x10;
+
+/// The logo's mode report as its class builds it: `08 01 01 05 <mode> 01 00 CK`.
+///
+/// Read off the setter at `0x180002020`: the template at `[rbp-0x30]` is
+/// `08 01 01 05` (`mov DWORD PTR [rbp-0x30],0x5010108`), the variable byte at
+/// `[rbp-0x2c]` is the function's fourth argument, and the last byte is written
+/// as `not(arg + 0x10)` at `0x18000206c`-`0x180002089`. The trace names that
+/// argument only as the value that also feeds its own checksum, so it is filled
+/// here with the effect id the class registers (`STATIC = 0x01`, `BREATHING =
+/// 0x02`, `OFF = 0x10`) rather than with a brightness - nothing in this function
+/// carries a percent.
+pub fn logo_mode_frame(mode: u8) -> [u8; FEATURE_LEN] {
+    let mut report = [0x08, 0x01, 0x01, 0x05, mode, 0x01, 0x00, 0x00];
+    report[7] = mode.wrapping_add(0x10);
+    report[7] = !report[7];
+    report
+}
+
+/// One lamp's colour: `14 01 <lamp> R G B 03 CK`, with the ordinary inclusive
+/// checksum - the driver computes it as `!(B + G + R + 0x19)` at
+/// `0x18000214b`-`0x18000216d`, and `0x19` is exactly the sum of the four fixed
+/// bytes `14 01 <lamp=1> 03`, so the two are the same law.
+pub fn logo_lamp_frame(lamp: u8, red: u8, green: u8, blue: u8) -> [u8; FEATURE_LEN] {
+    let head = [0x14, 0x01, lamp, red, green, blue, 0x03];
+    let mut report = [0u8; FEATURE_LEN];
+    report[..7].copy_from_slice(&head);
+    report[7] = checksum(&head);
+    report
+}
+
+/// Reports in one [`logo_command`]: the mode, then one per lamp.
+pub const LOGO_FRAMES: usize = 1 + LOGO_LAMPS.len();
+
+/// Everything one logo setting needs, in the order the driver sends it: the
+/// mode frame, then one colour frame per lamp. The class waits 50 ms between
+/// these reports (`add rax,0x7a120` on the 100 ns clock at `0x180002104`);
+/// callerspace already paces its sequence at 15 ms per report.
+pub fn logo_command(mode: u8, color: (u8, u8, u8)) -> Vec<[u8; FEATURE_LEN]> {
+    let (red, green, blue) = color;
+    let mut frames = Vec::with_capacity(LOGO_FRAMES);
+    frames.push(logo_mode_frame(mode));
+    for lamp in LOGO_LAMPS {
+        frames.push(logo_lamp_frame(lamp, red, green, blue));
+    }
+    frames
+}
+
 /// Reports in one [`strip_command`] for a watched effect: four per zone.
 pub const ZONE_FRAMES: usize = ZONES.len() * 4;
 
@@ -592,6 +649,36 @@ mod tests {
             &frame,
             &[0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAD]
         ));
+    }
+
+    #[test]
+    fn the_logo_frames_are_byte_exact_to_the_logo_class() {
+        // The mode frame, sealed the way the class does it (`not(mode + 0x10)`
+        // at 0x18000206c-0x180002089), for its own STATIC id.
+        assert_eq!(
+            logo_mode_frame(0x01),
+            [0x08, 0x01, 0x01, 0x05, 0x01, 0x01, 0x00, 0xEE]
+        );
+        // A lamp frame, and the driver's arithmetic for its tail byte
+        // (`!(B + G + R + 0x19)` at 0x18000214b-0x18000216d) - which is the
+        // inclusive checksum, since 0x19 is the sum of the fixed bytes.
+        let lamp = logo_lamp_frame(1, 0x00, 0xAE, 0xC7);
+        assert_eq!(&lamp[..7], [0x14, 0x01, 0x01, 0x00, 0xAE, 0xC7, 0x03]);
+        let as_the_driver_does = 0xC7u8.wrapping_add(0xAE).wrapping_add(0x00).wrapping_add(0x19);
+        assert_eq!(lamp[7], !as_the_driver_does);
+        assert_eq!(lamp[7], checksum(&[0x14, 0x01, 0x01, 0x00, 0xAE, 0xC7, 0x03]));
+        // One mode report, then one per lamp - the logo is three LEDs.
+        let all = logo_command(0x01, (0x00, 0xAE, 0xC7));
+        assert_eq!(all.len(), LOGO_FRAMES);
+        assert_eq!(all[0], logo_mode_frame(0x01));
+        assert_eq!(
+            &all[1..],
+            [
+                logo_lamp_frame(1, 0x00, 0xAE, 0xC7),
+                logo_lamp_frame(2, 0x00, 0xAE, 0xC7),
+                logo_lamp_frame(3, 0x00, 0xAE, 0xC7),
+            ]
+        );
     }
 
     #[test]

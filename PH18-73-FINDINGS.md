@@ -820,3 +820,63 @@ evidence in this lane is of two kinds: unit cells over the control model, and
 `HIDIOCGFEATURE` on the vendor interface, which answers with the last accepted
 frame including the checksum - and skips the non-vendor interface, which
 returns `EINVAL`).
+
+## 15. The cover logo is three lamps, and the app's frames addressed none of them
+
+Measured while validating the UI headlessly (2026-12-05 00:0x): the logo page
+accepted every colour choice and the device answer from `0d62:a01a` never
+changed - `/dev/hidraw9` answers `HIDIOCGFEATURE` with a **fixed status
+report** `88 00 01 06 5e 01 01 00` before and after any write. So unlike the
+ring, the logo has no attestation channel at all, and the only way to check it
+is the driver plus eyes on the lid.
+
+What the driver's **logo class** actually sends (`DarfonUSBController.dll`,
+builder `0x180002020`, called from the logo window at `0x18000af20` and from a
+shared helper at `0x18000244a`):
+
+```
+08 01 01 05 <mode> 01 00 !(mode + 0x10)      the mode report
+14 01 01 <R> <G> <B> 03 !(R+G+B+0x19)        lamp 1
+14 01 02 <R> <G> <B> 03 <ck>                 lamp 2
+14 01 03 <R> <G> <B> 03 <ck>                 lamp 3
+```
+
+- The template constants are stores at `[rbp-0x30]`, `[rbp-0x28]`, `[rbp-0x20]`
+  and `[rbp-0x18]`; the mode tail is written as `not(r9b + 0x10)` at
+  `0x18000206c`-`0x180002089`; a lamp tail is built at `0x18000214b`-`0x18000216d`
+  as `!(B + G + R + 0x19)`, which **is** this repository's inclusive checksum
+  (`0x19` = `14 + 01 + 01 + 03`).
+- The colour triples come from a caller-built array of **four-byte per-lamp
+  records**: the caller loop at `0x18000aed0`-`0x18000af07` walks `rdx` while
+  `rdx < r9`, with the record at `base + rdx*4`, copying three bytes and writing
+  `0` as the fourth; the lamp count is read from `[device+0x44]`. This is the
+  same 4-byte record the logo output-report caller at `0x180009900` builds, so
+  the per-lamp structure is shared between the two transports.
+- The class waits 50 ms between these reports (`add rax,0x7a120` on the 100 ns
+  clock at `0x180002104`) - three times the 15 ms the ring uses, and the same
+  15 ms `sunrex::REPORT_GAP` this repository already applies.
+- The mode byte's source is a stored state value (`[device+0x44]`), not a
+  percent: **these frames carry no brightness field**, so the page's
+  "Brightness: Cover logo" control has nothing to write here - the same
+  documented no-op as the strip's speed control.
+
+Why the app's logo looked dead: `magic_rgb::logo_reports` was the **keyboard**
+pipeline with two header reports, one colour report `14 00 R G B 00 ck 00` and
+one effect report - its own comment said the checksum sits at byte 7 "because
+the logo has one fewer meaningful field". Nothing in the class's frames matches
+that shape: there is no `00` slot byte, the lamp index is mandatory, and the
+report order is mode-then-lamps. A colour written in that layout addresses no
+lamp, which is exactly what was reported: the lid logo stayed red no matter what
+colour was chosen, and Breathing appeared not to work.
+
+What this branch now does: `protocol::darfon::{logo_mode_frame,
+logo_lamp_frame, logo_command}` (transcribed, with a cell pinning every byte
+including the two checksum derivations) and `magic_rgb::logo_frames` sending
+mode + lamp 1 + lamp 2 + lamp 3 for the Darfon logo class - the class that
+accepts `BA51 / A00A / A01A / A54A`, so the four products sharing this writer
+are all affected. **Not confirmed by observation**: the logo gives no readback,
+so this needs a look at a lid logo on any of those four models; the PH18-73's
+own lid logo is the natural first check, and until then the change is labelled
+transcribed rather than verified. The three-lamp addressing also means a
+per-lamp colour UI is possible for this light (the official profile already
+describes three differently coloured LEDs) - deliberately not built here.
