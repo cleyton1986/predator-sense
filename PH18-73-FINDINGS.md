@@ -264,9 +264,55 @@ Measured enough to know what is missing, not implemented:
   only; there is no speed field in the frames measured here. The Light bar
   page's speed control therefore does nothing on this chassis. Left visible
   rather than faked; a real fix is a UI decision, not a byte.
-- **Turbo, fan RPM, fan profiles, CoolBoost**: there is no facer quirk for this
-  board (`kernel/facer.c` knows `PHN18-71`, `PH18-71`, `PH16-72`), so none of
-  the WMI paths exist here at all. A kernel quirk is a separate change from
-  this one.
+- **Turbo, fan PWM, CoolBoost, the WMI four-zone keyboard**: there is no facer
+  quirk for this board (`kernel/facer.c` knows `PHN18-71`, `PH18-71`,
+  `PH16-72`, `PHN16-73`), so `/dev/acer-gkbbl-0` is never created. The WMI
+  method underneath it does answer here - see §8. The branch adds an
+  **experimental** quirk for `Predator PH18-73`, modelled on the existing
+  `PHN16-73` one, and it is not runtime-verified: it compiles, and the
+  evidence says the methods exist, but nobody has watched it work yet.
+- **Fan RPM and the power profiles already work** without any change of ours -
+  mainline `acer-wmi` covers those on this machine (§8).
 - Which of the two colour slots (`0x00`, `0x05`) the strip renders: both are
   written, because a read-back cannot say which one is showing.
+
+## 8. What the kernel already gives this chassis
+
+Measured 2026-12-04 on the same machine (kernel `7.3.4-3-MANJARO`), with no
+change of ours installed:
+
+- **`acer-wmi` is bound**: `/sys/devices/platform/acer-wmi`, `hwmon` device
+  named `acer` with `fan1_input`/`fan2_input` (both `4219` at the moment of
+  reading) and `temp1..3`. `capabilities::acer_hwmon_has("fan1_input")` accepts
+  the name `acer` as well as `facer`, so **fan RPM reading works on this chassis
+  today**, and the README row says so.
+- **Power profiles**: `/sys/firmware/acpi/platform_profile` exists with
+  `low-power quiet balanced balanced-performance performance`; read as
+  `performance`. Writing it as the desktop user gives `EACCES`, which is what
+  the app's privileged helper is for. So `performance_profiles` is already true.
+- **Turbo is readable only**: the attribute on this kernel is
+  `/sys/devices/platform/acer-wmi/turbo_sense/turbo_state`, mode `0444`, value
+  `0`. The app's Turbo switch writes facer's `…/acer-wmi/turbo_state`, which
+  does not exist here - a path and a writability difference, not a missing
+  feature in the firmware.
+- **The WMI gaming-keyboard method does answer.** `/sys/devices/platform/acer-wmi/four_zoned_kb/{four_zone_mode,per_zone_mode}`
+  looked like a kernel feature until it was traced: those files come from the
+  `linuwu_sense` DKMS module installed on this box
+  (`/usr/src/linuwu_sense-1.0/src/linuwu_sense.c`, `WMID_GUID4` +
+  `ACER_WMID_GET_GAMING_KB_BACKLIGHT_METHODID`), not from `acer-wmi`. What
+  matters here is that its reads return a real payload
+  (`four_zone_mode` = `0,0,1,0,0,174,199`, `per_zone_mode` =
+  `00aec7,00aec7,00aec7,000000,1`): the firmware answers that method on this
+  chassis, which is the method facer's `/dev/acer-gkbbl-0` drives. Evidence that
+  a quirk is worth trying; not proof that facer's payload format is right.
+- **The EC lighting controller is present**: `hidraw14` = `0018:0CF2:5130`
+  `ENEK5130`, usage page `0xFF5A`, feature reports `0x11` (9 B), `0xA1` (4 B),
+  `0xA2`, `0xA3` (11 B), `0xA4` (10 B). `--diagnose-lighting --probe` reads its
+  target list: **one target, `0x65 ModeKeyLED`**, and `0x83` (cover logo) is
+  *not* listed. So the lid logo really is the USB `a01a` device, and the
+  model file's `mculogo`/`magkey` flags point at the mode-key LED the EC does
+  advertise.
+- Two out-of-tree modules hold the Acer WMI GUID devices on this box
+  (`asense_rgb`: `61EF69EA…`, `79772EC5…`, `7A4DDFE7…`; and `linuwu_sense`).
+  Anyone testing facer on this machine has to mask them first - they will not
+  share those GUIDs quietly.
