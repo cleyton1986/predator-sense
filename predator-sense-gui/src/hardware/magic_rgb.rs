@@ -1005,9 +1005,66 @@ mod tests {
             .join("")
     }
 
+    /// The two hardware cells below write the same node, and the device's
+    /// read-back answers with the last frame stored - so two cells running
+    /// concurrently (surefire's cousin: cargo's default test threads) each read
+    /// back the other's bytes and both fail. That is exactly what happened on
+    /// the first run of this pair. Guarded here rather than by asking everyone
+    /// to remember `--test-threads=1`.
+    static STRIP_CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
+    fn the_real_strip_echoes_the_drivers_own_frame_shape() {
+        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The dynamic effects the page offers go out in the shape the vendor
+        // class builds (`darfon::driver_effect_frame`), which is NOT the shape
+        // measured on this machine (§4 of PH18-73-FINDINGS.md). What can be
+        // proved here is acceptance: the device must take that shape on this
+        // interface. What cannot be proved here is that it animates - that
+        // needs eyes, and the page says so.
+        let before = strip_state().expect("no strip reachable on this machine");
+        let frame = darfon::driver_effect_frame(darfon::StripEffect::Snake, 60);
+        let (file, path) = open(DeviceKind::Ring).expect("the node disappeared");
+        let mut report = [0u8; REPORT_LEN];
+        report[1..].copy_from_slice(&frame);
+        crate::hardware::hid_rgb::set_feature(&file, &mut report)
+            .unwrap_or_else(|error| panic!("the strip refused {}: {error}", hex(&frame)));
+        let after = strip_state().expect("the strip stopped answering reads");
+        assert!(
+            darfon::read_back_matches(&frame, &after),
+            "wrote {}, device stores {} - the driver's own shape has to be \
+             accepted by this device, not only the shape measured here",
+            hex(&frame),
+            hex(&after)
+        );
+        // Dark, then the frame it held, so the box ends as it was found.
+        let mut dark = [0u8; REPORT_LEN];
+        dark[1..].copy_from_slice(&darfon::effect_frame(0x00, 0, darfon::StripEffect::Off));
+        crate::hardware::hid_rgb::set_feature(&file, &mut dark)
+            .expect("the strip refused the dark frame");
+        for zone in [0x01u8, 0x02] {
+            let mut blank = [0u8; REPORT_LEN];
+            blank[1..]
+                .copy_from_slice(&darfon::effect_frame(zone, 0, darfon::StripEffect::Off));
+            crate::hardware::hid_rgb::set_feature(&file, &mut blank)
+                .expect("the strip refused the dark frame");
+        }
+        let mut restore = [0u8; REPORT_LEN];
+        restore[1..].copy_from_slice(&before);
+        crate::hardware::hid_rgb::set_feature(&file, &mut restore).unwrap_or_else(|error| {
+            panic!(
+                "could not restore {} on {}: {error}",
+                hex(&before),
+                path.display()
+            )
+        });
+    }
+
     #[test]
     #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
     fn the_real_strip_takes_the_sequence_and_echoes_it() {
+        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = strip_state().expect("no strip reachable on this machine");
         let sent = darfon::strip_command(darfon::StripEffect::Off, 0, (0, 0, 0));
         set_strip(darfon::StripEffect::Off, 0, 0, 0, 0)

@@ -241,7 +241,7 @@ numbering in that module was read correctly.
    because "the right devices are present" and "the app can drive them" are
    different statements, and only the second one explains a report.
 
-Tests: 28 new cells - 22 in the first pass (frame bytes, the read-back rule,
+Tests: 29 new cells - 22 in the first pass (frame bytes, the read-back rule,
 the product split, a planted sysfs topology where the refusing interface is
 listed first, the mode-name table the daemon and the page must agree on, the
 strip's mode list, the config record parse) and 6 for the class-table layer
@@ -257,14 +257,16 @@ it:
 
 | crate | before | after |
 |---|---|---|
-| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1234 passed, 1 failed, 10 ignored |
+| `predator-sense` (GUI) | 1221 passed, 1 failed, 9 ignored | 1234 passed, 1 failed, 11 ignored |
 | `predator-sense-protocol` | not run separately | 133 passed, 0 failed |
 | `predator-sense-installer` | (not run separately) | 156 passed, 0 failed |
 
-The ignored count is 10 rather than 9 because the strip's hardware cell is one
-of them, and it passes when run on purpose:
-`cargo test -- --ignored the_real_strip` writes, reads the device's echo and
-puts the frame back.
+The ignored count is 11 rather than 9 because both strip hardware cells are
+among them, and they pass when run on purpose:
+`cargo test -- --ignored the_real_strip` writes the watched sequence and the
+driver's own frame shape, reads each back from the device and puts the machine
+back - three runs in a row after the pair was serialized, so it is not passing
+on thread luck (see §13's fixture note).
 
 One gate note so nobody re-walks it: `tools/leak-check.sh --diff` reports 2
 FAIL / 1 WARN over this branch, and all three are **context lines of upstream
@@ -273,11 +275,35 @@ text inside my hunks** — `protocol/src/lib.rs:39`'s
 paragraph from `11b85de`. The lines this branch adds are clean; the tool checks
 the hunk, not just the `+`.
 
+**The three claims of this layer are mutation-proven**, each arm applied to the
+build copy on the laptop, the applied-pattern count asserted, and the file
+restored from a copy before the next arm:
+
+| arm | what it breaks | dies in |
+|---|---|---|
+| `Self::Snake => 0x57` → `0x03` | the ring's SNAKE back to the logo's id | `every_unwatched_effect_byte_is_the_id_the_ring_class_registers`, `the_driver_effect_frame_is_byte_exact_to_the_dll`, and in the GUI `the_strip_sends_the_watched_bytes_for_static_and_off` |
+| class ids routed through `watched_command` | the driver's frame shape never sent | `a_watched_effect_keeps_the_watched_sequence_and_a_class_one_the_driver_frame` |
+| `driver_checksum` including byte 4 | the vendor's law replaced by ours | `the_two_checksum_laws_differ_only_where_byte_four_is_not_zero`, `the_driver_effect_frame_is_byte_exact_to_the_dll` |
+
+After all three arms the file was diffed against the saved copy (identical) and
+the protocol suite re-run green, so the numbers above describe the committed
+tree and not a mutated one.
+
 The one failure is the same cell in both runs -
 `ui::lighting::columns::tests::two_columns_take_the_mockups_widths`, a
 GTK-layout width assertion unrelated to lighting hardware, already red on the
 untouched tag on this machine (GTK 4.24.1, libadwaita 1.10.0). +12 in the GUI crate, +7 in
 `protocol` and +3 in `installer` is exactly what this change adds.
+
+Wiring checked rather than assumed: the page's buttons come from
+`LightBarMode::available()` (`ui/lighting_page.rs:136`), which is
+transport-aware and therefore shows the strip's filtered list. The mockup
+renderer builds its own list from `LightBarMode::ALL` + `EXTENDED`
+(`ui/lighting/render.rs:72`) on purpose - a gallery image or the
+`theme_gallery` cell is not evidence of what a chassis offers. And
+`cx.zones` (`capabilities.light_bar_zones`) is false here, so no direction
+control appears for the strip; the inert control on that page is speed, which
+is documented in §7.
 
 ## 7. Open for PH18-73 parity
 
@@ -730,3 +756,24 @@ host-side pause between them — `add rax,0x249f0` on the 100 ns clock, i.e.
 uses as `sunrex::REPORT_GAP`, which is why the strip's sequence costs about
 0.17 s for twelve frames. The 64-byte output report of the logo class is a
 different layer, and nothing in the ring's setter touches it.
+
+### The driver's shape, attested on the machine
+
+That the ring accepts the driver's own frame shape is now measured, not only
+read out of the DLL: `magic_rgb::tests::the_real_strip_echoes_the_drivers_own_frame_shape`
+(an `#[ignore]`d cell) writes `08 05 <class SNAKE> 01 <brightness> 01 00 ck` to
+the strip's interface-0 node and reads it back byte-for-byte, then goes dark and
+puts the frame it found back. So §12's "the device stores and acts on both
+kinds" holds for the driver's frames as well as the bundle's, and the open
+question stays the one only eyes can settle: which frame *moves*.
+
+The fixture fact that bit on the first run of that pair, recorded so nobody
+blames a frame for it: the two strip cells drive the **same node**, and the
+device's read-back is last-write-wins. `cargo test` runs tests on threads by
+default, so the pair raced — each cell read back the other's bytes and both
+assertions failed, on code that passes 3/3 once serialized. They now share a
+`STRIP_CELL` mutex rather than depending on someone remembering
+`--test-threads=1`. The trap inside the trap: the failing cell aborted at its
+assertion, so its restore path never ran and the strip was left showing the
+effect under test (fixed by re-running the pair, which ends by restoring, and
+then putting the box back through its own service).
