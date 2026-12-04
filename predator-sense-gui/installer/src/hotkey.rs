@@ -394,11 +394,14 @@ pub(crate) fn run() -> AppResult {
     // produces no input-subsystem event - so it is polled alongside the
     // keyboards but parsed differently. Optional: older models have no such
     // key, and without the udev rule the node stays root-only.
-    match find_predator_key_hid() {
-        Some(path) => match File::open(&path) {
+    // Loaded first: on a chassis where both keys share the EC node, the user's
+    // mode_key.json decides which of the two a report belongs to.
+    let mode_key = ModeKey::load(&home);
+    match find_predator_key_hid(&mode_key) {
+        Some((path, kind)) => match File::open(&path) {
             Ok(file) => {
                 logger.info(format!("Tecla PredatorSense: monitorando {}", path.display()));
-                devices.push((path, file, DeviceKind::PredatorKey));
+                devices.push((path, file, kind));
             }
             Err(error) => logger.error(format!(
                 "Tecla PredatorSense: {} não pôde ser aberto: {error}",
@@ -410,7 +413,6 @@ pub(crate) fn run() -> AppResult {
         ),
     }
 
-    let mode_key = ModeKey::load(&home);
     let (ec_hids, ec_candidates) = find_ec_hid(&mode_key);
     // Every matching node is polled, not just the first: see find_ec_hid. One
     // node failing to open must not drop the others - on a composite keyboard
@@ -530,8 +532,9 @@ pub(crate) fn run() -> AppResult {
             if events & libc::POLLIN == 0 {
                 continue;
             }
-            if devices[index].2 == DeviceKind::PredatorKey {
-                match read_predator_key(&mut devices[index].1) {
+            let kind = devices[index].2;
+            if matches!(kind, DeviceKind::PredatorKey | DeviceKind::EcPredatorKey) {
+                match read_predator_key(&mut devices[index].1, kind) {
                     Ok(ConsumerReport::PredatorKey) => {
                         if last_activation.elapsed()
                             > Duration::from_secs(timing::HOTKEY_DEBOUNCE_SECS)
@@ -696,8 +699,13 @@ impl Default for ModeKey {
 /// The product is the whole `766A`-`766E` range, one id per keyboard layout
 /// SKU of the same keyboard: `766D` was measured, and a `766A` unit needed
 /// `mode_key.json` with the same report before this (issue #76).
-const MODE_KEY_MODELS: &[(&str, &str, &str, [u8; 3])] =
-    &[("PT14-51", "05AF", "766A-766E", [0x04, 0x81, 0xFF])];
+///
+/// On the PHN16-I71 the key does report through the EC, with the usual report,
+/// but the EC's product id there is `1825` (issue #107).
+const MODE_KEY_MODELS: &[(&str, &str, &str, [u8; 3])] = &[
+    ("PT14-51", "05AF", "766A-766E", [0x04, 0x81, 0xFF]),
+    ("PHN16-I71", "1025", "1825", hardware::EC_HID_MODE_KEY_REPORT),
+];
 
 impl ModeKey {
     const CONFIG: &'static str = ".config/predator-sense/mode_key.json";
@@ -863,6 +871,8 @@ enum DeviceKind {
     ModeKey,
     /// Raw HID node the PredatorSense key reports on.
     PredatorKey,
+    /// The same key where it reports on the EC's node (PHN16-I71).
+    EcPredatorKey,
 }
 
 /// The PredatorSense key's HID report on the Chicony keyboard's consumer
@@ -884,33 +894,101 @@ const PREDATOR_KEY_HID_VENDOR: &str = "04F2";
 const PREDATOR_KEY_HID_PRODUCT: &str = "0117";
 const PREDATOR_KEY_HID_INTERFACE: &str = "02";
 
-/// Chassis this report was confirmed on.
+/// Chassis whose PredatorSense key reports on the EC's HID node instead of the
+/// Chicony keyboard, as `(model, vendor, product)`. The report is the same,
+/// and the mode key shares the node with `04 85 ff` (issue #107).
+const EC_PREDATOR_KEY_MODELS: &[(&str, &str, &str)] = &[("PHN16-I71", "1025", "1825")];
+
+/// Where this chassis's PredatorSense key reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredatorKeySource {
+    /// Interface 2 of the Chicony keyboard.
+    Chicony,
+    /// The EC's HID node with these ids.
+    Ec {
+        vendor: &'static str,
+        product: &'static str,
+    },
+}
+
+/// `None` unless DMI names one of
+/// [`predator_sense_protocol::dmi::PREDATOR_KEY_MODELS`], compared as whole
+/// whitespace-separated words so `PH16-71` does not match `PH16-71X`.
+fn predator_key_source(product_name: &str) -> Option<PredatorKeySource> {
+    use predator_sense_protocol::dmi;
+    if !dmi::matches_model(product_name, dmi::PREDATOR_KEY_MODELS) {
+        return None;
+    }
+    let ec = EC_PREDATOR_KEY_MODELS
+        .iter()
+        .find(|(model, ..)| dmi::matches_model(product_name, &[model]));
+    Some(match ec {
+        Some(&(_, vendor, product)) => PredatorKeySource::Ec { vendor, product },
+        None => PredatorKeySource::Chicony,
+    })
+}
+
+/// Whether the EC node named by `hid_id` is to be watched for the key.
+///
+/// Not when `mode_key.json` gave the key's own report on this node to the mode
+/// key: the user's file wins, and one press must not do both.
+fn ec_predator_key_matches(vendor: &str, product: &str, mode_key: &ModeKey, hid_id: &str) -> bool {
+    let key = ModeKey {
+        vendor: vendor.to_string(),
+        product: product.to_string(),
+        report: PREDATOR_KEY_HID_REPORT.to_vec(),
+    };
+    key.matches(hid_id) && !(mode_key.matches(hid_id) && mode_key.is_press(&PREDATOR_KEY_HID_REPORT))
+}
+
+/// Chassis the Chicony report was confirmed on.
 ///
 /// `04F2:0117` is not unique to it - the same Chicony controller ships on the
 /// Helios 300 / PH317-56 generation. Without this gate the daemon would open
 /// interface 2 there too and treat any report starting `04 81 FF` as the
 /// PredatorSense key, launching the app (or, if the user bound a command,
 /// running it) when some ordinary consumer key is pressed.
-/// True when DMI names one of
-/// [`predator_sense_protocol::dmi::PREDATOR_KEY_MODELS`], compared as whole
-/// whitespace-separated words so `PH16-71` does not match `PH16-71X`.
+/// Locates that node. `None` when this is not a chassis with the key, when
+/// the device is absent, or when the udev rule granting group access was
+/// never installed.
 ///
-/// This now honours `PREDATOR_SENSE_FORCE_MODEL`, which the GUI always did and
-/// this did not: forcing a model used to give you the rebinding page without
-/// the daemon that makes the key work.
-fn chassis_has_predator_key() -> bool {
-    predator_sense_protocol::dmi::product_matches(
-        predator_sense_protocol::dmi::PREDATOR_KEY_MODELS,
-    )
+/// DMI is read through [`predator_sense_protocol::dmi::product_name`], which
+/// honours `PREDATOR_SENSE_FORCE_MODEL` like the GUI does: forcing a model
+/// must not give the rebinding page without the daemon that makes the key work.
+fn find_predator_key_hid(mode_key: &ModeKey) -> Option<(PathBuf, DeviceKind)> {
+    match predator_key_source(predator_sense_protocol::dmi::product_name())? {
+        PredatorKeySource::Chicony => {
+            find_chicony_predator_key_hid().map(|node| (node, DeviceKind::PredatorKey))
+        }
+        PredatorKeySource::Ec { vendor, product } => {
+            find_ec_predator_key_hid(vendor, product, mode_key)
+                .map(|node| (node, DeviceKind::EcPredatorKey))
+        }
+    }
 }
 
-/// Locates that node. `None` when this is not a chassis with the key, when
-/// the keyboard is absent, or when the udev rule granting group access was
-/// never installed.
-fn find_predator_key_hid() -> Option<PathBuf> {
-    if !chassis_has_predator_key() {
-        return None;
+fn find_ec_predator_key_hid(vendor: &str, product: &str, mode_key: &ModeKey) -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/hidraw").ok()?;
+    for entry in entries.flatten() {
+        let Ok(uevent) = fs::read_to_string(entry.path().join("device/uevent")) else {
+            continue;
+        };
+        let matches_device = uevent.lines().any(|line| {
+            line.strip_prefix("HID_ID=")
+                .is_some_and(|id| ec_predator_key_matches(vendor, product, mode_key, id.trim()))
+        });
+        if !matches_device {
+            continue;
+        }
+        let node = PathBuf::from("/dev").join(entry.file_name());
+        if node.exists() {
+            return Some(node);
+        }
     }
+    None
+}
+
+fn find_chicony_predator_key_hid() -> Option<PathBuf> {
     let entries = fs::read_dir("/sys/class/hidraw").ok()?;
     for entry in entries.flatten() {
         let base = entry.path();
@@ -986,10 +1064,20 @@ fn classify_consumer_report(buffer: &[u8]) -> ConsumerReport {
     }
 }
 
-fn read_predator_key(file: &mut File) -> Result<ConsumerReport, std::io::Error> {
+/// What a report means on the node it came from. The Fn backlight reports were
+/// only ever seen on the Chicony keyboard, so on the EC node the PredatorSense
+/// key is the one report acted on.
+fn classify_predator_key_report(buffer: &[u8], kind: DeviceKind) -> ConsumerReport {
+    match classify_consumer_report(buffer) {
+        ConsumerReport::Brightness(_) if kind == DeviceKind::EcPredatorKey => ConsumerReport::Other,
+        report => report,
+    }
+}
+
+fn read_predator_key(file: &mut File, kind: DeviceKind) -> Result<ConsumerReport, std::io::Error> {
     let mut buffer = [0u8; 64];
     let read = file.read(&mut buffer)?;
-    Ok(classify_consumer_report(&buffer[..read]))
+    Ok(classify_predator_key_report(&buffer[..read], kind))
 }
 
 /// Runs whatever the user bound the PredatorSense key to.
@@ -2206,6 +2294,65 @@ mod tests {
     }
 
     #[test]
+    fn the_phn16_i71_mode_key_is_on_its_own_ec_product() {
+        for name in ["Predator PHN16-I71\n", "Predator PHN16-i71"] {
+            let key = ModeKey::for_product(name);
+            assert!(key.matches("0018:00001025:00001825"), "{name}");
+            assert!(!key.matches("0018:00001025:0000174B"), "{name}");
+            assert!(key.is_press(&[0x04, 0x85, 0xff]));
+            assert!(!key.is_press(&PREDATOR_KEY_HID_REPORT));
+        }
+    }
+
+    #[test]
+    fn each_chassis_looks_for_the_predator_key_in_one_place() {
+        let ec = Some(PredatorKeySource::Ec {
+            vendor: "1025",
+            product: "1825",
+        });
+        assert_eq!(predator_key_source("Predator PHN16-I71"), ec);
+        assert_eq!(predator_key_source("Predator PHN16-i71"), ec);
+        assert_eq!(
+            predator_key_source("Predator PH16-71"),
+            Some(PredatorKeySource::Chicony)
+        );
+        for other in ["Predator PT14-51", "Predator PHN16-71", "Predator PHN16-I71X", ""] {
+            assert_eq!(predator_key_source(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_ec_predator_key_node_yields_to_the_users_mode_key() {
+        let id = "0018:00001025:00001825";
+        let built_in = ModeKey::for_product("Predator PHN16-I71");
+        let watches = |mode_key: &ModeKey, id: &str| {
+            ec_predator_key_matches("1025", "1825", mode_key, id)
+        };
+        assert!(watches(&built_in, id));
+        assert!(!watches(&built_in, "0018:00001025:0000174B"));
+        // mode_key.json gave this very report to the mode key.
+        let claimed = ModeKey {
+            report: PREDATOR_KEY_HID_REPORT.to_vec(),
+            ..built_in.clone()
+        };
+        assert!(!watches(&claimed, id));
+        // The same report claimed on another device changes nothing here.
+        assert!(watches(&ModeKey::for_product("Predator PT14-51"), id));
+    }
+
+    #[test]
+    fn the_ec_node_only_acts_on_the_predator_key() {
+        let on_ec = |report: &[u8]| classify_predator_key_report(report, DeviceKind::EcPredatorKey);
+        assert_eq!(on_ec(&[0x04, 0x81, 0xFF]), ConsumerReport::PredatorKey);
+        assert_eq!(on_ec(&[0x04, 0x85, 0xFF]), ConsumerReport::Other);
+        assert_eq!(on_ec(&BACKLIGHT_UP_HID_REPORT), ConsumerReport::Other);
+        assert_eq!(
+            classify_predator_key_report(&BACKLIGHT_UP_HID_REPORT, DeviceKind::PredatorKey),
+            ConsumerReport::Brightness(BacklightKey::Up)
+        );
+    }
+
+    #[test]
     fn mode_key_default_follows_chassis() {
         let pt14 = ModeKey::for_product("Predator PT14-51\n");
         assert_eq!(pt14.vendor, "05AF");
@@ -2223,6 +2370,7 @@ mod tests {
         assert!(!pt14.is_press(&[0x04, 0x00, 0x00]));
 
         // Whole words only, and every other chassis keeps the EC mapping.
+        assert_eq!(ModeKey::for_product("Predator PHN16-71"), ModeKey::default());
         assert_eq!(ModeKey::for_product("Predator PT14-51X"), ModeKey::default());
         assert_eq!(ModeKey::for_product("Predator PH315-54"), ModeKey::default());
         assert_eq!(ModeKey::for_product(""), ModeKey::default());

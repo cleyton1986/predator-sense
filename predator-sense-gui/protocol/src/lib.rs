@@ -2583,7 +2583,7 @@ pub mod dmi {
     /// One list, used by the daemon that watches the key and by the GUI page
     /// that offers to rebind it. Add a model only once someone has confirmed
     /// it on real hardware.
-    pub const PREDATOR_KEY_MODELS: &[&str] = &["PH16-71"];
+    pub const PREDATOR_KEY_MODELS: &[&str] = &["PH16-71", "PHN16-I71"];
 
     /// Chassis whose Chicony keyboard is confirmed to accept the 24-bit
     /// command family ([`keyboard`](crate::keyboard): `B1..` preamble, `0x14`
@@ -2796,7 +2796,12 @@ mod dmi_tests {
 
     #[test]
     fn the_predator_key_list_is_the_one_both_crates_use() {
-        assert_eq!(dmi::PREDATOR_KEY_MODELS, &["PH16-71"]);
+        assert_eq!(dmi::PREDATOR_KEY_MODELS, &["PH16-71", "PHN16-I71"]);
+        // The tables spell it "PHN16-i71"; the owner's DMI says "I71".
+        assert!(dmi::matches_model(
+            "Predator PHN16-i71",
+            dmi::PREDATOR_KEY_MODELS
+        ));
     }
 
     #[test]
