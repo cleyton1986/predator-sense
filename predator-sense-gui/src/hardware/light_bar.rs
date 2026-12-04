@@ -310,6 +310,17 @@ pub enum Transport {
     UsbStrip,
 }
 
+impl Transport {
+    /// How the diagnostics report names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zones => "per-zone WMI node",
+            Self::Wmi => "WMI lighting node",
+            Self::UsbStrip => "USB strip (no WMI node on this chassis)",
+        }
+    }
+}
+
 pub fn transport() -> Option<Transport> {
     // The zone check goes to `light_bar_zones` directly, not through
     // `capabilities::get()`: the capability table asks `is_available()` while

@@ -464,6 +464,67 @@ pub fn format_probe(outcome: &ProbeOutcome, out: &mut String) {
     }
 }
 
+/// What this app's own lookups decide about the machine it is running on.
+///
+/// The node listing above answers "what is connected"; this answers "what the
+/// app would do about it", which is the question an issue report usually needs:
+/// a chassis can have the right devices and still be driven through the wrong
+/// interface, and that is invisible in a plain sysfs dump. Computed from the
+/// same functions the app uses, and it only reads sysfs - nothing is opened
+/// and no ioctl is issued, so the default report keeps that promise.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DetectionSummary {
+    /// The bar transport the app picks (`light_bar::transport()`).
+    pub bar_transport: Option<&'static str>,
+    /// The node a strip write would go to.
+    pub strip_node: Option<String>,
+    /// The node a cover-logo write would go to.
+    pub logo_node: Option<String>,
+    /// The node a keyboard write would go to.
+    pub keyboard_node: Option<String>,
+    /// Whether an ENEK5130 I2C-HID controller is present at all. Which targets
+    /// it advertises is a `--probe` question.
+    pub hid_rgb_present: bool,
+}
+
+/// [`DetectionSummary`] as the app's own code computes it on this machine.
+pub fn detect_for_report() -> DetectionSummary {
+    let shown = |path: Option<std::path::PathBuf>| path.map(|p| p.display().to_string());
+    DetectionSummary {
+        bar_transport: crate::hardware::light_bar::transport().map(|t| t.label()),
+        strip_node: shown(crate::hardware::magic_rgb::ring_node()),
+        logo_node: shown(crate::hardware::magic_rgb::logo_node()),
+        keyboard_node: shown(crate::hardware::magic_rgb::keyboard_node()),
+        hid_rgb_present: crate::hardware::hid_rgb::is_available(),
+    }
+}
+
+fn format_detection(summary: &DetectionSummary, out: &mut String) {
+    let _ = writeln!(out, "what this app would drive:");
+    let _ = writeln!(
+        out,
+        "  light bar: {}",
+        summary.bar_transport.unwrap_or("no transport it can reach")
+    );
+    for (label, node) in [
+        ("USB strip (rear)", &summary.strip_node),
+        ("USB cover logo", &summary.logo_node),
+        ("USB keyboard", &summary.keyboard_node),
+    ] {
+        let _ = writeln!(out, "  {label}: {}", node.as_deref().unwrap_or("(no device)"));
+    }
+    let _ = writeln!(
+        out,
+        "  ENEK5130 I2C-HID: {}",
+        if summary.hid_rgb_present {
+            "present (which targets it advertises needs --probe)"
+        } else {
+            "absent"
+        }
+    );
+    let _ = writeln!(out);
+}
+
 /// Builds the whole report from sysfs and `/dev`. With `probe`, also reads
 /// feature report `A1` of each `0xFF5A` node (see [`probe_node`]).
 pub fn report(probe: bool) -> String {
@@ -511,6 +572,8 @@ pub fn report(probe: bool) -> String {
         }
     );
     let _ = writeln!(out);
+
+    format_detection(&detect_for_report(), &mut out);
 
     let mut names: Vec<String> = fs::read_dir(HIDRAW_CLASS)
         .map(|entries| {
@@ -763,6 +826,38 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("takes feature reports"), "{out}");
+    }
+
+    #[test]
+    fn the_detection_section_names_the_transport_and_the_nodes() {
+        // The fixture is the shape a PH18-73 actually produces (measured
+        // 2026-12-04): no WMI node, the strip on hidraw5, the logo on hidraw9,
+        // the keyboard on hidraw3, and an ENEK5130 present.
+        let mut out = String::new();
+        format_detection(
+            &DetectionSummary {
+                bar_transport: Some("USB strip (no WMI node on this chassis)"),
+                strip_node: Some("/dev/hidraw5".into()),
+                logo_node: Some("/dev/hidraw9".into()),
+                keyboard_node: Some("/dev/hidraw3".into()),
+                hid_rgb_present: true,
+            },
+            &mut out,
+        );
+        assert!(
+            out.contains("USB strip (no WMI node on this chassis)"),
+            "{out}"
+        );
+        assert!(out.contains("/dev/hidraw5"), "{out}");
+        assert!(out.contains("/dev/hidraw9"), "{out}");
+        assert!(out.contains("needs --probe"), "{out}");
+
+        // A machine the app cannot drive says so plainly.
+        let mut empty = String::new();
+        format_detection(&DetectionSummary::default(), &mut empty);
+        assert!(empty.contains("no transport it can reach"), "{empty}");
+        assert!(empty.contains("(no device)"), "{empty}");
+        assert!(empty.contains("absent"), "{empty}");
     }
 
     /// The report goes into public issues: a Bluetooth device's name, often its owner's,

@@ -297,6 +297,22 @@ pub fn is_ring_available() -> bool {
     find_hidraw(DeviceKind::Ring).is_some()
 }
 
+/// Which node the app would actually write for each device kind, as the
+/// diagnostics report shows it. Sysfs only: nothing is opened here.
+pub fn keyboard_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Keyboard)
+}
+
+/// See [`keyboard_node`].
+pub fn logo_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Logo)
+}
+
+/// See [`keyboard_node`].
+pub fn ring_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Ring)
+}
+
 /// `darfon`'s reports carry no report ID; on the wire it is a leading zero,
 /// as for every other report this module sends.
 fn with_report_id(content: [u8; darfon::FEATURE_LEN]) -> [u8; REPORT_LEN] {

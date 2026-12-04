@@ -220,7 +220,11 @@ numbering in that module was read correctly.
    and on resume, with the same retry ladder the other restores use.
 5. **`--diagnose-lighting`**: the Darfon interfaces are named, and the report
    says which node takes a feature report and which would refuse one, so a
-   pasted report answers the question instead of just listing descriptors.
+   pasted report answers the question instead of just listing descriptors. It
+   also prints what the app itself decides about the machine - the bar
+   transport it picked and the node each of the three USB writes would go to -
+   because "the right devices are present" and "the app can drive them" are
+   different statements, and only the second one explains a report.
 
 Tests: 22 new cells (frame bytes, the read-back rule, the product split, a
 planted sysfs topology where the refusing interface is listed first, the
