@@ -344,3 +344,63 @@ Two things follow, and the first is an open question rather than a finding:
 - The logo device does **not** echo writes, so nothing in this branch relies
   on a read-back there. `strip_state()` and the read-back rule are
   ring-specific, and the module docs say so.
+
+## 10. What the vendor software reports about this machine (its own log)
+
+The installed app leaves a log behind
+(`…/LocalCache/Roaming/acerPredatorSense/logs/predatorsense.log`, 1.8 MB,
+written 2026-11-26 on this machine). Its lighting service answers
+`GET_LIGHTING_DEVICE_COUNT` with **4**, then `GET_LIGHTING_DEVICE_INFO` per HID
+instance. That is the chassis's own inventory, straight from the vendor's
+runtime rather than from a decompile:
+
+| HID instance | lamps | effects it advertises |
+|---|---|---|
+| `HID\VID_0D62&PID_A21A&MI_01` (rear ring) | **36** | Dazzling, Firework, Garden, RowWave, Off |
+| `HID\VID_0D62&PID_A01A&MI_01` | 14 | Dazzling, Firework, Garden, Neon, RowWave, SnakeLink, Off |
+| `HID\VID_0D62&PID_A01A&MI_02` | 16 | Dazzling, Firework, Garden, RowWave, Off |
+| `HID\VID_05AF&PID_867B&MI_00&Col03` (keyboard) | 104 | 28: Breathing, Custom, Dazzling, Fireball, Firework, Garden, Heartbeat, Lightning, LowBattery, Matrix, Music, Neon, NewMail, Number, RainDrop, Ripple, RowWave, Screen, Snake, SnakeLink, Snow, Wave_CCW, Wave_CW, Wave_D, Wave_L, Wave_R, Wave_U, Off |
+
+Two consequences for this patch, both uncomfortable and both stated rather
+than smoothed over:
+
+1. **The animated effects are a host-driven lamp stream, not a mode byte.** The
+   service applies them with
+   `SET_DYNAMIC_LIGHTING_EFFECT {device_id, effect, fps, color, brightness,
+   duration, allow_color, auto_color}` and its own `USER_DYNAMIC_EFFECT`
+   numbering (`RowWave=8`, `Firework=9`, `Garden=17`, `Dazzling=19`). That is a
+   *third* numbering, distinct from the `SupportedEffect` ids a scenario record
+   stores for the same names (`Dazzling=24`, `RowWave=36`), and neither is
+   proven to be this effect report's byte - the only two codes watched on
+   hardware here are `STATIC = 0x00` and `MAG_OFF = 0x40`. A 36-lamp animation
+   at a given fps almost certainly rides the interface's 64-byte **output**
+   report (the descriptor has one); this branch does not touch that path, and
+   the real parity work for the ring lives there.
+2. **`lamp_count: 36` sharpens §9's open question** rather than answering it:
+   three slots are known to light the ring, nine respond, thirty-six lamps are
+   advertised. Getting the rest is a per-lamp protocol question with a
+   per-lamp answer - not a wider `ZONES` list.
+
+The saved scenario on the same machine (`ProfilePool/config.json`) records the
+same four devices with the app-level indices: `AcerUSBKeyboard Device`
+(device 1, 132 LED entries), `MagKey` (device 1 payload, `MAG_STATIC`),
+`AcerUSBLogo Device` (device 2, **three LEDs with three different colours**),
+`AcerUSBLightBar Device` (device 3, `milkyway`, single colour) and
+`AcerUSBInfiniteRing Device` (device 4, `infinitering`, single colour). So the
+front bar and the rear ring are two separate lights, and the lid logo really
+does have individually-coloured lamps - which is exactly why writing several
+slots at once made it read as "changing colours" rather than as one colour.
+
+### Where the per-lamp format would come from next
+
+Neither driver installed on this machine helps with it: `linuwu_sense` (the
+source at `/usr/src/linuwu_sense-1.0/src/linuwu_sense.c` is a WMI/`acer-wmi`
+descendant - `WMID_GUID4` gaming-keyboard methods, `HID_REQ_SET_REPORT`
+feature writes) never touches the `0d62` USB devices, and `asense_rgb` only
+claims the three Acer WMI GUID devices. So the lamp stream lives in the
+`a2xx` class of `DarfonUSBController.dll` - constructor at `0x18000b050`,
+selected by the product check at `0x1800015d0` - and the honest routes to it
+are that class's disassembly, or a live capture of the Windows app driving
+the ring (e.g. a `HidD_SetFeature`/`WriteFile` trace while `Dazzling` runs).
+Neither was done for this patch; it is recorded as the next step rather than
+guessed at in code.

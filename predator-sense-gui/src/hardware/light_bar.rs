@@ -524,17 +524,20 @@ pub fn effects_are_unseen(transport: Option<Transport>) -> bool {
     }
 }
 
-/// The modes the USB strip offers, in display order (Off last): exactly the
-/// ones its own effect numbering can spell, so nothing on this page is a
-/// button whose frame the strip would store and ignore.
+/// The modes the USB strip offers, in display order (Off last).
+///
+/// Only the two that have been watched as light on a PH18-73. The device
+/// accepts and stores the others - `strip_effect` carries the whole scenario
+/// table, and 39 of 39 zone/effect frames came back echoed byte-for-byte -
+/// but acceptance is not appearance, and that machine's vendor software
+/// advertises a different vocabulary for this light altogether: four
+/// dynamic effects (`Dazzling`, `Firework`, `Garden`, `RowWave`) over 36
+/// lamps, driven with an `fps` from a per-lamp layer rather than by the
+/// effect report here (`PH18-73-FINDINGS.md`). Until someone with the
+/// hardware says which of those codes moves what, this page offers two
+/// buttons that both work rather than thirteen that might.
 fn strip_modes() -> Vec<LightBarMode> {
-    let mut modes: Vec<LightBarMode> = LightBarMode::ALL
-        .into_iter()
-        .chain(LightBarMode::EXTENDED)
-        .filter(|mode| *mode != LightBarMode::Off && mode.strip_effect().is_some())
-        .collect();
-    modes.push(LightBarMode::Off);
-    modes
+    vec![LightBarMode::Static, LightBarMode::Off]
 }
 
 /// The state a blank writes.
@@ -952,27 +955,23 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_page_offers_only_the_modes_its_numbering_can_spell() {
+    fn the_strip_page_offers_only_what_has_been_seen_as_light() {
         let modes = strip_modes();
+        assert_eq!(modes, vec![LightBarMode::Static, LightBarMode::Off]);
         assert_eq!(modes.last(), Some(&LightBarMode::Off), "Off stays last");
-        for dropped in [LightBarMode::Strobe, LightBarMode::Scanner] {
-            assert!(!modes.contains(&dropped), "no strip spelling for {dropped:?}");
+        // Everything else stays available to map, but is not offered: the
+        // vendor's own inventory of this light names four dynamic effects,
+        // and none of them has been watched on hardware yet.
+        for unwatched in [
+            LightBarMode::Wave,
+            LightBarMode::Breathing,
+            LightBarMode::Snake,
+            LightBarMode::Strobe,
+            LightBarMode::Scanner,
+        ] {
+            assert!(!modes.contains(&unwatched), "{unwatched:?} is not confirmed here");
         }
-        for mode in &modes {
-            assert!(mode.strip_effect().is_some(), "{mode:?} would be a dead button");
-        }
-        // Everything the WMI page offers except the two unspellable modes.
-        let mut expected: Vec<LightBarMode> = LightBarMode::ALL
-            .into_iter()
-            .chain(LightBarMode::EXTENDED)
-            .filter(|m| {
-                *m != LightBarMode::Off
-                    && *m != LightBarMode::Strobe
-                    && *m != LightBarMode::Scanner
-            })
-            .collect();
-        expected.push(LightBarMode::Off);
-        assert_eq!(modes, expected);
+        assert!(LightBarMode::Wave.strip_effect().is_some(), "mappable, just not offered");
     }
 
     #[test]

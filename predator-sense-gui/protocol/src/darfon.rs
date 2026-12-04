@@ -134,7 +134,17 @@ pub const COLOUR_SLOT: u8 = 0x05;
 /// [`StripEffect::Static`] and [`StripEffect::Off`] were watched on real
 /// hardware; the rest are accepted and stored by the device (the write is
 /// echoed back by `HIDIOCGFEATURE`) but their movement has not been told
-/// apart by eye, so an app should not claim more for them than that.
+/// apart by eye, so an app should not offer them as confirmed.
+///
+/// Worth knowing before extending this table: the same app, on this machine,
+/// reports the light's own effect set in a *different* vocabulary - four
+/// dynamic effects (`Dazzling`, `Firework`, `Garden`, `RowWave`) over
+/// `lamp_count: 36`, sent through a separate layer with an `fps` parameter and
+/// its own `USER_DYNAMIC_EFFECT` numbering (`RowWave=8`, `Firework=9`,
+/// `Garden=17`, `Dazzling=19`). Those are not codes in this table: this one is
+/// what a scenario record stores, the other is what the vendor's lighting
+/// service puts on the lamps. Both, with the log lines they came from, are in
+/// `PH18-73-FINDINGS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StripEffect {
     Static,
