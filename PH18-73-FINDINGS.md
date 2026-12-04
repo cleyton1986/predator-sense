@@ -879,7 +879,16 @@ accepts `BA51 / A00A / A01A / A54A`, so the four products sharing this writer
 are all affected. **Not confirmed by observation**: the logo gives no readback,
 so this needs a look at a lid logo on any of those four models; the PH18-73's
 own lid logo is the natural first check, and until then the change is labelled
-transcribed rather than verified. The three-lamp addressing also means a
+transcribed rather than verified.
+
+Who else shares that writer, checked before shipping rather than after: the class
+accepts `BA51 / A00A / A01A / A54A`, so #26's PH16-72 (`0d62:ba51`) is on the same
+code. In the compatibility table no model with a Darfon logo is marked tested for RGB
+(PH16-72 and PH18-73 both read 🟡, "implemented, not tested"), and #26 itself
+reports the logo path as broken - so no claimed-working behaviour depends on the
+keyboard-shaped layout this replaces.
+
+The three-lamp addressing also means a
 per-lamp colour UI is possible for this light (the official profile already
 describes three differently coloured LEDs) - deliberately not built here.
 
