@@ -696,8 +696,13 @@ impl Default for ModeKey {
 /// The product is the whole `766A`-`766E` range, one id per keyboard layout
 /// SKU of the same keyboard: `766D` was measured, and a `766A` unit needed
 /// `mode_key.json` with the same report before this (issue #76).
-const MODE_KEY_MODELS: &[(&str, &str, &str, [u8; 3])] =
-    &[("PT14-51", "05AF", "766A-766E", [0x04, 0x81, 0xFF])];
+///
+/// On the PHN16-I71 the key does report through the EC, with the usual report,
+/// but the EC's product id there is `1825` (issue #107).
+const MODE_KEY_MODELS: &[(&str, &str, &str, [u8; 3])] = &[
+    ("PT14-51", "05AF", "766A-766E", [0x04, 0x81, 0xFF]),
+    ("PHN16-I71", "1025", "1825", hardware::EC_HID_MODE_KEY_REPORT),
+];
 
 impl ModeKey {
     const CONFIG: &'static str = ".config/predator-sense/mode_key.json";
@@ -2206,6 +2211,17 @@ mod tests {
     }
 
     #[test]
+    fn the_phn16_i71_mode_key_is_on_its_own_ec_product() {
+        for name in ["Predator PHN16-I71\n", "Predator PHN16-i71"] {
+            let key = ModeKey::for_product(name);
+            assert!(key.matches("0018:00001025:00001825"), "{name}");
+            assert!(!key.matches("0018:00001025:0000174B"), "{name}");
+            assert!(key.is_press(&[0x04, 0x85, 0xff]));
+            assert!(!key.is_press(&PREDATOR_KEY_HID_REPORT));
+        }
+    }
+
+    #[test]
     fn mode_key_default_follows_chassis() {
         let pt14 = ModeKey::for_product("Predator PT14-51\n");
         assert_eq!(pt14.vendor, "05AF");
@@ -2223,6 +2239,7 @@ mod tests {
         assert!(!pt14.is_press(&[0x04, 0x00, 0x00]));
 
         // Whole words only, and every other chassis keeps the EC mapping.
+        assert_eq!(ModeKey::for_product("Predator PHN16-71"), ModeKey::default());
         assert_eq!(ModeKey::for_product("Predator PT14-51X"), ModeKey::default());
         assert_eq!(ModeKey::for_product("Predator PH315-54"), ModeKey::default());
         assert_eq!(ModeKey::for_product(""), ModeKey::default());
