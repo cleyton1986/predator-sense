@@ -404,3 +404,72 @@ are that class's disassembly, or a live capture of the Windows app driving
 the ring (e.g. a `HidD_SetFeature`/`WriteFile` trace while `Dazzling` runs).
 Neither was done for this patch; it is recorded as the next step rather than
 guessed at in code.
+
+## 11. The effect table inside `DarfonUSBController.dll`
+
+The DLL (111,936 B, dated 2025-12-14, from the `predatorservice.inf` driver
+store) exports one controller class per light:
+
+```
+CreateRGBController_AcerUSBLogoClassInstance
+CreateRGBController_AcerUSBLightBarClassInstance
+CreateRGBController_AcerUSBInfiniteRingClassInstance
+CreateRGBController_AcerUSBKeyboardClassInstance
+```
+
+and its class-selection checks line up with them. Two things fall out that
+neither the app bundle nor the profile file gives:
+
+- **The light bar and the infinity ring are one class, one chip.** The class
+  entered from the product check accepting `A20A/A21A/A55A` (constructor
+  `0x18000b050`) references *both* `acer Lightbar Device` and
+  `acer InfiniteRing Device`, and registers effects for both. So `milkyway`
+  (front bar) and `infinitering` (rear ring) are two logical lights on the
+  same `0d62:a21a` device - which is why `lamp_count` there is 36 and why one
+  interface cannot be "the ring" by itself.
+- **Transports split by purpose.** The class calls `hid_send_feature_report`
+  (34 call sites through the hidapi import at `0x180011200`) for mode and
+  colour, and `hid_write` (6 sites at `0x180011210`) with a length of
+  **65 bytes** - the interface's 64-byte output report. The animation the
+  vendor service applies with `fps` rides the output report, not the feature
+  report this branch writes.
+
+The class also registers its effects as (name, code, flags) triples. Read out
+of that registration code - first dword is the effect id, second the flags
+word:
+
+| effect | logo class (`a01a` family) | light bar + ring class (`a21a` family) |
+|---|---|---|
+| OFF | `0x10`, 0x64 | `0x10`, 0x64 |
+| STATIC | `0x01`, 0xd1 | `0x01`, 0xd1 |
+| BREATHING | `0x02`, 0xd1 | `0x02`, 0xd1 |
+| SNAKE | `0x03`, 0xd3 | `0x57`, 0xd3 |
+| WAVE | `0x04`, 0x97 | — |
+| NEON | `0x05`, 0x91 | — |
+| SWIPING | `0x07`, 0xd7 | `0x61`, 0xd7 |
+| DAZZLING | — | `0x0a`, 0xd7 |
+| RIPPLE | — | `0x58`, 0xd7 |
+| RAINDROP | — | `0x59`, 0xd7 |
+| FIREBALL | — | `0x5b`, 0xd7 |
+| ROWWAVE | — | `0x5d`, 0xd7 |
+| RACING | — | `0x5e`, 0xd7 |
+| PINGPONG | — | `0x5f`, 0xd7 |
+| SPROUTING | — | `0x62`, 0xd7 |
+| DISCO | — | `0x63`, 0xd7 |
+
+Read this as **what the vendor's software knows**, not as a wire format: the
+step from these ids to the bytes of an actual report was not traced, and it
+would be irresponsible to publish one as the other. What *is* pinned on
+hardware stays what §4-§5 record - the effect-report byte `0x00` holds a
+colour and `0x40` stops the animation, both watched on the machine, and both
+echoed back by the device. Note also that the ring's advertised list
+(Dazzling, Firework, Garden, RowWave) is only partly present in the class:
+`Firework` and `Garden` have no string in this DLL at all, so they are
+service-level names mapped onto something else.
+
+Practical consequence for this project: an effects page for this light should
+not be built from the scenario enum (`SupportedEffect`) - three different
+numberings already exist for the same names, and only two codes have been
+seen to do anything on the wire. The per-lamp output report is where the real
+feature lives, and reaching it means tracing one of these registration
+records through to the `hid_write` buffer.

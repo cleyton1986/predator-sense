@@ -144,7 +144,10 @@ pub const COLOUR_SLOT: u8 = 0x05;
 /// `Garden=17`, `Dazzling=19`). Those are not codes in this table: this one is
 /// what a scenario record stores, the other is what the vendor's lighting
 /// service puts on the lamps. Both, with the log lines they came from, are in
-/// `PH18-73-FINDINGS.md`.
+/// `PH18-73-FINDINGS.md`. The driver itself keeps a *fourth* numbering again
+/// (`STATIC=0x01`, `OFF=0x10`, `DAZZLING=0x0a`), transcribed in §11 of that
+/// file - none of the three or four should be assumed equal to another, and
+/// only two bytes have ever been watched doing something on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StripEffect {
     Static,
