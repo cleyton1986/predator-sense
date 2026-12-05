@@ -1551,3 +1551,39 @@ the mode-key light (and `0x64 TurboKeyLED` is in the vendor table but not
 advertised here), and it needs either the app's existing root helper or a change
 to ASense's rule — the latter being a policy call for the owner, not something to
 do quietly on the way past.
+
+## 27. Competing Acer lighting tools removed from the test machine (2026-12-05 16:4x-16:5x, the notebook, `sudo`, method: `systemctl disable --now` + `dkms remove` + files)
+
+Owner's instruction: "just uninstall competing software completely for now", after the
+EC node turned out to be locked by ASense's udev policy rather than by a missing
+rule. What was on the box, found by inventory rather than assumption:
+
+| tool | how it was installed | state before | action |
+|---|---|---|---|
+| ASense (`asense.service`/`.socket`, `/usr/libexec/asense`, **DKMS module `asense-rgb/0.4.0`**, `71-asense-hid.rules`) | local build (its `INSTALL-PROVENANCE.txt`: version 0.4.0, commit `3860157`, `origin=local-build`) | socket enabled, daemon active, module loaded | units disabled, `rmmod asense_rgb`, `dkms remove -m asense-rgb -v 0.4.0 --all`, `/usr/libexec/asense` + rule + `/usr/src/asense-rgb-0.4.0` removed |
+| `linuwu_sense` (oneshot "unload at shutdown" unit + **DKMS `linuwu_sense/1.0`**) | dkms | enabled, module not loaded | unit removed, `dkms remove -m linuwu_sense -v 1.0 --all`, `/usr/src` tree removed |
+| DAMX (`damx-daemon.service`, `/opt/damx` 117 MB) | manual | **enabled and running** (two `DAMX-Daemon` pids) | disabled, unit and `/opt/damx` removed |
+| `acer-rgb` (this lane's own boot-time RGB stopgap: service + `/usr/local/bin/acer-rgb*` + `/etc/acer-rgb` + `90-acer-rgb.rules`) | manual | enabled, one-shot (already exited) | service and udev rule removed, binaries and config moved into the archive — its boot writes race predator-sense |
+| `openrgb` (pacman `openrgb 1.1-1`, `openrgb.service`) | package | service **disabled**, not running | **left alone** (a pacman package for general RGB hardware, not a live competitor on this chassis) |
+| `acer-turbo-pin.service` | manual | enabled, active | **kept** — it re-publishes the EC Turbo power budget (the NVIDIA TGP grant), not a lighting writer |
+
+Everything was archived first: `~/claude-scratch/20261205-drop-competing/20261205-144426/`
+holds `competing-files.tar.gz` (63,310,401 B: the binaries, unit files, `/etc/acer-rgb`,
+the renamed ASense rule), copies of the four `asense_rgb.ko.zst` module files, `units.txt`
+and `lsmod-before.txt`. Reinstall is: untar, `dkms install` the module trees back, restore
+the unit files and `systemctl enable` them.
+
+**Verified after (all as the desktop user, no sudo):** `lsmod | grep -c asense|linuwu` = 0,
+competing units = 0, dirs = 0; all four HID nodes are `crw-rw---- root:input`
+(`hidraw3` keyboard, `hidraw5` front strip, `hidraw9` rear bar + cover logo, `hidraw14` EC);
+`--diagnose-lighting --probe` as the plain user now reaches the EC and prints
+`0xFF59`/`0xFF5A`, `collection 0xFF5A:0001 <- EC lighting controller (PredatorSense 5.x)`
+and its Feature-report inventory; the lane's two real-device strip cells still pass.
+
+**One trap this leaves, and it matters for testing:** the desktop entry
+`com.predator.sense.desktop` runs `/opt/predator-sense/predator-sense`, which is an
+**installed build from 2026-11-28** — before every fix in this branch. Its
+`predator-sense-boot-apply.service` is disabled so it does nothing at boot, but clicking
+the menu icon would test the old binary and appear to disprove the new one. Either run
+the lane build directly (`~/claude-scratch/20261204-psense-pr/upstream/predator-sense-gui/target/release/predator-sense`)
+or install the lane build over `/opt/predator-sense`.
