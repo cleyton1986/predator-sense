@@ -1027,3 +1027,37 @@ the rear edge**. The same position limit applies to the keyboard: the side view
 stops at the middle of the board, so any claim about the rest of the keys needs a
 photo from above and to the right. Anything asserted about ring appearance without that is
 asserted on acceptance alone, which §4 already showed is not appearance.
+
+## 18. This layer's claims, and the harness defect that voided its first run
+
+Six mutation arms for the two changes in `03c915b` / `053befa` — each applied to
+the build copy, each asserted to have actually applied (hash differs from the
+pristine copy) before its result is believed, and the pristine copy restored and
+re-compared after every arm, not just at the end:
+
+| arm | what it breaks | result |
+|---|---|---|
+| `CLASS_LAYOUT_LOGO_PRODUCTS = LOGO_PRODUCTS` | the logo scoping (every product gets the class grammar) | killed |
+| `wants_panel_companion` without the `Static` test | the keyboard companion fires for unverified mode bytes | killed |
+| panel-node test replaced by `if true` | the panel interface resolved by enumeration order | killed |
+| `colour(0x05)` → `colour(0x00)` | one of the two sub-slots the working controller writes | killed |
+| panel effect frame mode `0x00` → `0x01` | the static mode byte | killed |
+| panel checksum law `!sum` → `0xFF - sum(first 6)` | the frame law shared with the strip | killed |
+
+**The first run of this harness was void and is recorded as void.** Its
+`restore()` copied from `$HOME/claude-scratch/.../predator-sense/...`, a path
+that exists on the machine the script was *written* on, not on the machine it was
+*run* on. Every `cp` failed, the guard still compared a non-existent file (so
+"mutation applied" was true by accident), and arms 2-5 stacked on top of arm 1's
+mutation. Its "killed" lines proved nothing, and the build copy was left mutated
+— which is what `RESTORE FAILED` in that output was telling me. The fixed script
+restores from a copy staged on the same host, checks the restore after each arm,
+and re-runs the suite green afterwards before any number is quoted. Two rules
+that would have caught it without hindsight: a restore source must be on the same
+host as the restore target, and a mutation arm is worthless unless the arm's
+*restored* state is also proven — otherwise the next arm's result belongs to both.
+
+Counts after this layer: `protocol` 136 passed / 0 failed, GUI 1240 passed /
+1 failed (`two_columns_take_the_mockups_widths`, pre-existing, §7) / 11 ignored,
+`installer` 156 / 0, release build clean. Eight cells added here, two of which
+are upstream's own logo pins restored rather than new claims.
