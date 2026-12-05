@@ -1053,3 +1053,67 @@ Counts after this layer: `protocol` 136 passed / 0 failed, GUI 1240 passed /
 1 failed (`two_columns_take_the_mockups_widths`, pre-existing, §7) / 11 ignored,
 `installer` 156 / 0, release build clean. Eight cells added here, two of which
 are upstream's own logo pins restored rather than new claims.
+
+## 19. Keyboard brightness, Off, and the animations that do not animate (2026-12-05 07:4x)
+
+All numbers below are measured **inside a region derived from the lit board**
+(`y 388..708, x 462..697`, from the bounding box of red-dominant pixels while the
+panel is red). The two earlier keyboard measurements in this file used
+whole-frame masks and are superseded: the lit wall and desk lamp contributed
+~146,000 "lit" pixels against a few thousand of keyboard, which is why they read
+as flat.
+
+**The brightness lever is a per-zone frame, and the app's slider was not
+writing it.** `08 02 01 0A <percent> 00 00 ck` (zone `0x01` = the panel):
+
+| frame state | board luminance | red-dominant px |
+|---|---|---|
+| percent 0 | 1.0 | 3,721 |
+| percent 100 | 13.1 | 32,362 |
+| percent 0 again | 1.0 | 3,710 |
+| percent 100 again | 13.5 | 32,548 |
+
+By contrast the byte the app's slider writes today — byte 5 of the effect report
+— is inert on this keyboard (luminance 9.4 to 9.6 across 0-100 %), and so is the
+global `88 <percent>` frame (13.0 to 13.8 across 0-100 %). This corrects the
+`88` reading in §16, which was taken on the room-dominated mask: inside the ROI
+the conclusion is the same, but the evidence is now the right one.
+
+**`Off` (mode `0x40`) does not darken this keyboard.** Measured across five
+bursts it stayed at luminance 13.6-14.8 with red hue, i.e. it kept showing the
+previous colour. Darkness is percent 0 in the zone frame, so `set_keyboard_effect`
+now sends that for `Off` on this product.
+
+**No effect code animates.** Thirteen modes (`Static`, `Breathing`, `Wave`,
+`Snake`, `Neon`, `Spot`, `Star`, `Rainbow`, `Slash`, `Zoom`, `RowWave`,
+`Swiping`, `Off`) each written and sampled over ~6 s as five bursts: the largest
+luminance swing of any mode was 1.2 (Static's own was 1.1, which is the scene's
+drift), the largest change in the lit mask was 243 px against a threshold of
+1,500, and every mode stayed `RRRRR` in dominant channel. So on this chassis the
+`MAG_*` codes produce a **held colour only**. The animation mechanism this
+keyboard actually uses is not found yet — candidates are the `08 05 …` frame
+family the strip animates with, sent to the keyboard's `0xFF89` interface, or a
+parameter in `SunrexUSBKeyboard.dll`'s `867b` class that has not been traced.
+This is stated as an open gap rather than papered over by offering modes that do
+nothing: the page currently lists them, and an owner who selects `Wave` on a
+PH18-73 will see no animation.
+
+**Zone attribution on the `a21a` (ring) chip, differential:** zone `0x01` produces
+a clear light (2,028 changed px, mean `(44,86,51)` green, delta +167); zone `0x00`
+a weak one (335 px, delta +61); zones `0x02`-`0x05` nothing separable from noise —
+their apparent changes were red-hued (`(77,21,36)`), i.e. the room, not the blue
+and cyan that were asked for. The **front / hand-rest bar is still not
+attributed**: it is not lit by any zone of `a21a` that the camera could see, and
+the EC (`0018:0CF2:5130`, `hidraw14`) — the vendor's `mculogo`/`milkyway`
+candidate — is `crw------- root root` on this box, because the app's own udev
+rule (`KERNELS=="0018:0CF2:5130.*", MODE="0660", GROUP="input"`) only lands when
+the installer runs, and every session so far has clicked *Skip*. Reading its
+capability report as root gives `a1 01 65 00 00` (4 bytes) and report `0x03` a
+28-byte block; the app's ENEK5130 path expects target `0x83` advertising, which
+these bytes do not show — so the front bar is probably **not** the EC path either.
+Next lead, from the driver: the class that claims `A20A / A21A / A55A` is the one
+whose constructor carries the `acer Lightbar Device` string (`0x18000b0b3`),
+which suggests the light bar is driven through this same `a21a` device by way of
+the **output report** path (§13's `00 41 01 …`, four bytes per lamp) rather than
+by feature-report zones. That is unimplemented here and is the most promising
+remaining route to the front bar.

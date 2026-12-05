@@ -100,16 +100,47 @@ enum ColourSlot {
     Panel,
 }
 
-/// Keyboards whose colour report addresses a slot rather than a flag. Only
-/// `05af:867b` has been measured; every other keyboard keeps the flag.
-const PANEL_SLOT_KEYBOARD_PRODUCTS: &[u16] = &[0x867B];
+/// What has been measured about one keyboard product's frame grammar. Only
+/// `05af:867b` has been measured; every other keyboard keeps the behaviour this
+/// project shipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyboardQuirks {
+    colour_slot: ColourSlot,
+    /// The zone whose `08 02 <zone> 0A <percent>` frame carries the panel's
+    /// brightness, if the keyboard has one. The app's slider otherwise lands in
+    /// byte 5 of the effect report, which this generation ignores: measured on
+    /// a PH18-73 on 2026-12-05, that frame at 0 % gave luminance 1.0 and at
+    /// 100 % gave 13.5 (repeated in both directions), while the same percent in
+    /// the effect report and in the global `88` frame changed nothing.
+    brightness_zone: Option<u8>,
+}
 
-fn colour_slot_for(product: u16) -> ColourSlot {
-    if PANEL_SLOT_KEYBOARD_PRODUCTS.contains(&product) {
-        ColourSlot::Panel
-    } else {
-        ColourSlot::MagFlag
+const KEYBOARD_QUIRKS: &[(u16, KeyboardQuirks)] = &[(
+    0x867B,
+    KeyboardQuirks {
+        colour_slot: ColourSlot::Panel,
+        brightness_zone: Some(0x01),
+    },
+)];
+
+fn keyboard_quirks(product: u16) -> KeyboardQuirks {
+    match KEYBOARD_QUIRKS.iter().find(|(id, _)| *id == product) {
+        Some((_, quirks)) => *quirks,
+        None => KeyboardQuirks {
+            colour_slot: ColourSlot::MagFlag,
+            brightness_zone: None,
+        },
     }
+}
+
+/// The panel brightness frame for a keyboard that addresses brightness per zone:
+/// `08 02 <zone> 0A <percent> 00 00 ck`.
+fn zone_brightness_frame(zone: u8, percent: u8) -> [u8; REPORT_LEN] {
+    let head = [0x08u8, 0x02, zone, 0x0A, percent.min(100), 0x00, 0x00];
+    let mut report = [0u8; REPORT_LEN];
+    report[1..8].copy_from_slice(&head);
+    report[8] = checksum(head.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte)));
+    report
 }
 
 const REPORT_LEN: usize = 9;
@@ -511,8 +542,8 @@ fn keyboard_reports(
     reverse: bool,
     color: (u8, u8, u8),
     per_key_family: bool,
-    colour_slot: ColourSlot,
-) -> [[u8; REPORT_LEN]; 4] {
+    quirks: KeyboardQuirks,
+) -> Vec<[u8; REPORT_LEN]> {
     let code = if per_key_family && effect == KeyboardEffect::Slash {
         KeyboardEffect::Slash2.wire_code()
     } else {
@@ -539,7 +570,7 @@ fn keyboard_reports(
         .wrapping_add(0x0A);
     r3[8] = checksum(sum3);
 
-    let slot = match colour_slot {
+    let slot = match quirks.colour_slot {
         // The documented `MAG_*` flag, as the `766A`-`766E` and other
         // Sunrex generations take it.
         ColourSlot::MagFlag => u8::from(is_mag),
@@ -558,8 +589,19 @@ fn keyboard_reports(
         .wrapping_add(0x14);
     r4[8] = checksum(sum4);
 
-    [HEADER_REPORTS[0], HEADER_REPORTS[1], r3, r4]
+    let mut reports = vec![HEADER_REPORTS[0], HEADER_REPORTS[1]];
+    if let Some(zone) = quirks.brightness_zone {
+        // `Off` on this keyboard is darkness, not a mode byte: sending effect
+        // code `0x40` leaves the panel lit at whatever it was showing, while
+        // the zone's own percent at 0 turns it off (measured luminance 1.0
+        // against 13.5, both directions, 2026-12-05).
+        let percent = if effect == KeyboardEffect::Off { 0 } else { brightness_byte };
+        reports.push(zone_brightness_frame(zone, percent));
+    }
+    reports.extend([r3, r4]);
+    reports
 }
+
 
 /// The per-key frame that shows `effect` on the `766A`-`766E` family, or
 /// `None` for an effect that frame cannot show (every animated one, which
@@ -635,7 +677,7 @@ pub fn set_keyboard_effect(
     } else {
         brightness_pct
     };
-    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue), per_key_family, colour_slot_for(product));
+    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue), per_key_family, keyboard_quirks(product));
     if per_key_family {
         let mut writer = file.try_clone().map_err(|e| e.to_string())?;
         write_output_report(&mut writer, &path, &init_report())?;
@@ -908,27 +950,51 @@ mod tests {
     fn the_measured_keyboard_addresses_a_colour_slot_not_the_mag_flag() {
         // `Static` is `MAG_STATIC` (0x41), so the flag law would put a `1` in
         // byte 3 - the WASD colour slot on this device.
-        assert_eq!(colour_slot_for(0x867B), ColourSlot::Panel);
+        assert_eq!(keyboard_quirks(0x867B).colour_slot, ColourSlot::Panel);
+        assert_eq!(keyboard_quirks(0x867B).brightness_zone, Some(0x01));
         for product in [0x766Au16, 0x766E, 0x666A] {
-            assert_eq!(colour_slot_for(product), ColourSlot::MagFlag, "{product:#06x}");
+            assert_eq!(keyboard_quirks(product).colour_slot, ColourSlot::MagFlag, "{product:#06x}");
         }
-        let panel = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, ColourSlot::Panel);
-        let flagged = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, ColourSlot::MagFlag);
-        assert_eq!(panel[3][3], 0x00, "panel colour slot");
+        let panel = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, keyboard_quirks(0x867B));
+        let flagged = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
+        // The 0x867B sequence carries the per-zone brightness frame the other
+        // keyboards do not, so its colour report is the fifth frame.
+        assert_eq!(panel[4][3], 0x00, "panel colour slot");
         assert_eq!(flagged[3][3], 0x01, "the MAG_* flag, unchanged elsewhere");
-        assert_eq!(&panel[3][..3], &flagged[3][..3]);
-        assert_eq!(&panel[3][4..8], &flagged[3][4..8], "only byte 3 may differ, plus the checksum that covers it");
+        assert_eq!(&panel[4][..3], &flagged[3][..3]);
+        assert_eq!(&panel[4][4..8], &flagged[3][4..8], "only byte 3 may differ, plus the checksum that covers it");
         // The checksum follows the byte it covers: the two frames cannot share one.
-        assert_ne!(panel[3][8], flagged[3][8]);
+        assert_ne!(panel[4][8], flagged[3][8]);
     }
 
     #[test]
     fn the_colour_slot_fix_reproduces_the_frame_the_camera_saw_work() {
         // The frame whose whole-board effect is shown in PH18-73-FINDINGS.md
         // §16, byte for byte: `14 00 00 00 ff 00 00` plus `!sum`.
-        let reports = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0xFF, 0), false, ColourSlot::Panel);
+        let reports = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0xFF, 0), false, keyboard_quirks(0x867B));
         // checksum: 0x14 + 0xFF wraps to 0x13, complement 0xEC
-        assert_eq!(reports[3], [0x00, 0x14, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xEC]);
+        assert_eq!(reports[4], [0x00, 0x14, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xEC]);
+    }
+
+    #[test]
+    fn off_on_a_zone_brightness_keyboard_is_zero_percent_not_a_mode_byte() {
+        let on = keyboard_reports(KeyboardEffect::Static, 70, 0, false, (10, 20, 30), false, keyboard_quirks(0x867B));
+        let off = keyboard_reports(KeyboardEffect::Off, 70, 0, false, (10, 20, 30), false, keyboard_quirks(0x867B));
+        assert_eq!(on[2][5], 70, "the slider's percent rides the zone frame");
+        assert_eq!(off[2][5], 0, "and Off drives it to zero");
+        assert_eq!(&off[..2], &on[..2], "the headers stay");
+    }
+
+    #[test]
+    fn the_brightness_frame_is_the_one_the_camera_measured() {
+        // `08 02 01 0A <pct> 00 00 ck` sits between the headers and the effect
+        // report, and only for the product that needs it.
+        let reports = keyboard_reports(KeyboardEffect::Static, 62, 0, false, (0, 0, 0), false, keyboard_quirks(0x867B));
+        assert_eq!(reports.len(), 5, "headers, brightness, effect, colour");
+        assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x01, 0x0A, 62, 0x00, 0x00, 0xAC]);
+        let plain = keyboard_reports(KeyboardEffect::Static, 62, 0, false, (0, 0, 0), false, keyboard_quirks(0x766A));
+        assert_eq!(plain.len(), 4, "other keyboards send what they always sent");
+        assert_eq!(plain[2], [0x00, 0x08, 0x02, 0x41, 10, 62, 0x00, 0x00, 0x6C]);
     }
 
     #[test]
@@ -997,7 +1063,7 @@ mod tests {
 
     #[test]
     fn keyboard_static_white_matches_a_hand_computed_sequence() {
-        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255), false, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         assert_eq!(reports[0], HEADER_REPORTS[0]);
         assert_eq!(reports[1], HEADER_REPORTS[1]);
         // byte3=0x41 (Static), byte4=10-4=6, byte5=100, byte6=0 (not reversed),
@@ -1010,7 +1076,7 @@ mod tests {
 
     #[test]
     fn keyboard_wave_reversed_sets_direction_flag_and_byte7() {
-        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), false, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         // byte6 = 0xE0 (reversed), byte7 = reverse(1) + 1 = 2, byte4 = 10-9 = 1.
         assert_eq!(reports[2][4], 1);
         assert_eq!(reports[2][6], 0xE0);
@@ -1023,10 +1089,10 @@ mod tests {
     fn per_key_family_wave_reversed_keeps_byte6_clear_like_the_official_driver() {
         // SunrexUSBKeyboard.dll FUN_1800018b0: byte6 = 0xE0 only for a random
         // colour; the direction is byte7 = direction + 1 on Wave.
-        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), true, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         let sum3: u8 = 1u8.wrapping_add(0).wrapping_add(2).wrapping_add(50).wrapping_add(0x43).wrapping_add(0x0A);
         assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x43, 1, 50, 0x00, 2, !sum3]);
-        let forward = keyboard_reports(KeyboardEffect::Wave, 50, 9, false, (0, 200, 230), true, ColourSlot::MagFlag);
+        let forward = keyboard_reports(KeyboardEffect::Wave, 50, 9, false, (0, 200, 230), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         assert_eq!(forward[2][6], 0x00);
         assert_eq!(forward[2][7], 1);
     }
@@ -1043,7 +1109,7 @@ mod tests {
             KeyboardEffect::RowWave,
         ];
         for effect in effects {
-            let reports = keyboard_reports(effect, 30, 5, true, (10, 20, 30), true, ColourSlot::MagFlag);
+            let reports = keyboard_reports(effect, 30, 5, true, (10, 20, 30), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
             assert_eq!(reports[2][6], 0x00, "{effect:?}");
             assert_eq!(reports[2][7], 0x00, "{effect:?}");
         }
@@ -1052,17 +1118,17 @@ mod tests {
     #[test]
     fn per_key_family_sends_slash_as_0x4c_like_the_official_driver() {
         // FUN_1800018b0: `case 'I': case 'L': cVar4 = 'L'`.
-        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, false, (255, 0, 0), true, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, false, (255, 0, 0), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         let sum3: u8 = 6u8.wrapping_add(40).wrapping_add(0x4C).wrapping_add(0x0A);
         assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x4C, 6, 40, 0x00, 0x00, !sum3]);
         assert_eq!(reports[3][3], 1);
-        let slash2 = keyboard_reports(KeyboardEffect::Slash2, 40, 4, false, (255, 0, 0), true, ColourSlot::MagFlag);
+        let slash2 = keyboard_reports(KeyboardEffect::Slash2, 40, 4, false, (255, 0, 0), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         assert_eq!(reports, slash2);
     }
 
     #[test]
     fn other_keyboards_keep_their_confirmed_slash_and_reverse_bytes() {
-        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, true, (255, 0, 0), false, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, true, (255, 0, 0), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         assert_eq!(reports[2][3], 0x49);
         assert_eq!(reports[2][6], 0xE0);
     }
@@ -1072,7 +1138,7 @@ mod tests {
         // Off (0x40) is still in the MAG_* range, so byte3 of report 4 stays 1
         // - it is not the same thing as the single-packet instant-off shortcut
         // this module deliberately does not implement (see module docs).
-        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0), false, ColourSlot::MagFlag);
+        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None });
         assert_eq!(reports[2][3], 0x40);
         assert_eq!(reports[3][3], 1);
     }
