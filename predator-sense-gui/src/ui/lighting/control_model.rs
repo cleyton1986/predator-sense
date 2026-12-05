@@ -1172,10 +1172,9 @@ pub fn set_bar_choice(setup: &mut LightingSetup, cx: &Context, light: PreviewLig
     };
     if light == PreviewLight::Bar && cx.bar_chips && !cx.zones {
         bar(m).strip_select = match value {
-            crate::hardware::light_bar::STRIP_FRONT | crate::hardware::light_bar::STRIP_REAR => {
-                value
-            }
-            _ => crate::hardware::light_bar::STRIP_BOTH,
+            predator_sense_protocol::darfon::STRIP_SELECT_FRONT
+            | predator_sense_protocol::darfon::STRIP_SELECT_REAR => value,
+            _ => predator_sense_protocol::darfon::STRIP_SELECT_BOTH,
         };
     }
 }

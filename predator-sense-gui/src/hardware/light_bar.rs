@@ -39,9 +39,9 @@ pub const SPEED_MAX: u8 = 5;
 
 /// Which of the two USB bars a strip setting addresses. See
 /// [`LightBarState::strip_select`].
-pub const STRIP_BOTH: u8 = 0;
-pub const STRIP_FRONT: u8 = 1;
-pub const STRIP_REAR: u8 = 2;
+pub const STRIP_BOTH: u8 = predator_sense_protocol::darfon::STRIP_SELECT_BOTH;
+pub const STRIP_FRONT: u8 = predator_sense_protocol::darfon::STRIP_SELECT_FRONT;
+pub const STRIP_REAR: u8 = predator_sense_protocol::darfon::STRIP_SELECT_REAR;
 /// Brightness is a percentage in the official app's capture (`0..100`).
 pub const BRIGHTNESS_MAX: u8 = 100;
 
@@ -1014,6 +1014,22 @@ mod tests {
             blank_state(off, Transport::UsbStrip)
         );
         assert_eq!(blank_state(saved, Transport::Wmi).mode, LightBarMode::Wave);
+    }
+
+    #[test]
+    fn a_bar_state_written_before_the_split_parses_and_means_both_bars() {
+        // The split added `strip_select`. A config written by an older build has
+        // no such key, and it must not fail to parse (a failed parse runs on
+        // defaults silently) nor change what the user had: no number means the
+        // one bar the machine has, or both where there are two.
+        let state: LightBarState = serde_json::from_str(
+            r#"{"mode":"Static","speed":3,"brightness":100,
+               "red":10,"green":20,"blue":30,"direction":2}"#,
+        )
+        .expect("an older config has to parse");
+        assert_eq!(state.strip_select, STRIP_BOTH, "no stored number: both bars");
+        assert_eq!(state.mode, LightBarMode::Static);
+        assert_eq!(state.direction, 2, "the keys that were there are still read");
     }
 
     #[test]

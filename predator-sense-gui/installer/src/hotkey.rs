@@ -2263,8 +2263,8 @@ fn find_darfon_chip(chip: darfon::StripChip) -> Option<PathBuf> {
 /// lit has been told the choice works.
 fn saved_strip_light(select: u8) -> darfon::StripLight {
     match select {
-        1 => darfon::StripLight::FrontStrip,
-        2 => darfon::StripLight::RearBar,
+        darfon::STRIP_SELECT_FRONT => darfon::StripLight::FrontStrip,
+        darfon::STRIP_SELECT_REAR => darfon::StripLight::RearBar,
         _ => darfon::StripLight::All,
     }
 }

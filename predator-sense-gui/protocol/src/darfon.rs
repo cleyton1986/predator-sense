@@ -351,6 +351,13 @@ impl StripLight {
     }
 }
 
+/// The stored "which bar" numbers, shared by the GUI's `LightBarState` and the
+/// installer's replay: a config contract between two crates, so the numbers live
+/// where both can see them rather than being written out twice.
+pub const STRIP_SELECT_BOTH: u8 = 0;
+pub const STRIP_SELECT_FRONT: u8 = 1;
+pub const STRIP_SELECT_REAR: u8 = 2;
+
 /// The selector the vendor's own captured frames use for "every segment of this
 /// chip's bar" (`08 05 5d 05 64 08 01`). Both Darfon chips have one; on the
 /// strip chip it lights the same front region as zone `0x01`.
