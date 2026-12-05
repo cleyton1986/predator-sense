@@ -1891,3 +1891,40 @@ is measuring its own harness.
 The remaining question - whether the logo's write steals the strip's colour when both
 groups use the app's internal order - is what `group-order.sh` measures: G1 strip-group
 first / logo-group last, G2 the reverse. Owner's readout recorded when it lands.
+
+## 33. The rear strip and the cover logo are ONE light on `0d62:a01a` (owner's readout, 2026-12-05 21:2x)
+
+`group-order.sh` kept each group's frames in the app's own order and swapped only the
+order of the two groups - strip zone `0x5D` (blue) and logo zone `0x01` (green). The
+owner's readout, in sequence:
+
+- one group written, then the other: **the strip lit for a blink and went out** while the
+  logo ran its effect;
+- the reverse order: **the logo went out and the strip glowed green - the logo's colour** -
+  for a few seconds;
+- after the final clear: both off.
+
+So a single colour state and a single mode state govern both lights on this chip, and
+writing either group takes the other one away. That explains the two open complaints at
+once:
+
+1. **"The back strip is always on the same rainbow."** The logo's effect - which the owner
+   confirms works, `Snake` cycling - is the *same* effect state the strip renders. There is
+   no independent rear-bar effect to set, and writing the bar's frames re-commits the chip
+   for the logo too.
+2. **"Light bar animations don't seem to work, they always keep the same as static."** The
+   page's bar frames cannot produce motion on this chip; the motion the logo shows comes
+   from the lamp layer (§13), which this branch does not implement.
+
+This is a placement problem, not a byte bug: the page models the rear bar as a second
+addressable light on a chip that has only one light state. Options, in the order I would
+take them - the first is a design fork and is the owner's call:
+
+- **Model the truth:** on a chassis whose rear bar shares a chip with the logo, treat
+  `logo + rear edge` as one light (one colour, one effect) - the "Which bar" choice then
+  selects *where the colour is written*, not two independent lights - and say so in
+  `--diagnose-lighting`.
+- **Re-assert on every page:** whichever page writes last re-applies the other's setting, so
+  the visible state matches the last thing the user chose (fragile: two pages, one state).
+- **Implement the lamp layer** (§13's `00 41 01` + four bytes per lamp) if real, independent
+  animation for these two lights is wanted. That is a lane of its own.
