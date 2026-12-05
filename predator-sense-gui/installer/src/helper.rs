@@ -11,6 +11,7 @@ use predator_sense_protocol::base64_lite;
 use predator_sense_protocol::grub_splash;
 use predator_sense_protocol::battery;
 use predator_sense_protocol::coolboost;
+use predator_sense_protocol::cover_logo;
 use predator_sense_protocol::dmi;
 use predator_sense_protocol::helper::{
     Action as HelperAction, CpuGovernor, EnergyPreference, Switch, OPTIONAL_VALUE_SKIP,
@@ -1184,6 +1185,19 @@ fn run_with_paths(args: &[String], sysfs: &Path, ec: &Path) -> AppResult {
                 &index.to_string(),
                 &sysfs.join(thermal_profile::SYSFS_INDEX),
             )
+        }
+        HelperAction::CoverLogo => {
+            let state = cover_logo::State::parse(&args[1]).ok_or_else(|| {
+                fail("cover-logo: expected RRGGBB,brightness,enabled (brightness 0..100, enabled 0|1)")
+            })?;
+
+            let attribute = sysfs.join(cover_logo::SYSFS_ATTR);
+
+            if !attribute.is_file() {
+                return Err(fail("cover-logo: not supported"));
+            }
+
+            write_attr("cover-logo", &state.wire_value(), &attribute)
         }
         HelperAction::DiscreteGpuMode => {
             // 1 (hybrid/Optimus) or 2 (discrete-only) - see discrete_gpu_mode
@@ -4595,5 +4609,78 @@ mod tests {
             let raw = keyboard::percent_to_raw(percent);
             assert_eq!(packets[2][4], raw, "{percent} %");
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_logo_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn invoke(root: &Path, value: &str) -> AppResult {
+        run_with_paths(
+            &["cover-logo".into(), value.into()],
+            root,
+            &root.join("ec"),
+        )
+    }
+
+    #[test]
+    fn writes_valid_cover_logo_state() {
+        let root = TempDir::new().unwrap();
+        let attr = root.path().join(cover_logo::SYSFS_ATTR);
+
+        fs::create_dir_all(attr.parent().unwrap()).unwrap();
+        fs::write(&attr, "2400ff,100,1\n").unwrap();
+
+        invoke(root.path(), "FF0000,50,1").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&attr).unwrap(),
+            "ff0000,50,1\n"
+        );
+
+        invoke(root.path(), "0000ff,100,0").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&attr).unwrap(),
+            "0000ff,0,0\n"
+        );
+    }
+
+    #[test]
+    fn invalid_cover_logo_requests_preserve_state() {
+        let root = TempDir::new().unwrap();
+        let attr = root.path().join(cover_logo::SYSFS_ATTR);
+        let original = "2400ff,100,1\n";
+
+        fs::create_dir_all(attr.parent().unwrap()).unwrap();
+        fs::write(&attr, original).unwrap();
+
+        for invalid in [
+            "zzzzzz,50,1",
+            "ff000,50,1",
+            "ff0000,101,1",
+            "ff0000,-1,1",
+            "ff0000,+50,1",
+            "ff0000,50,2",
+            "ff0000,50,1,1",
+            "ff0000,50,1\n",
+            "ff0000,50,1\0",
+        ] {
+            assert!(invoke(root.path(), invalid).is_err());
+            assert_eq!(fs::read_to_string(&attr).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn unsupported_cover_logo_is_not_created() {
+        let root = TempDir::new().unwrap();
+        let attr = root.path().join(cover_logo::SYSFS_ATTR);
+
+        fs::create_dir_all(attr.parent().unwrap()).unwrap();
+
+        assert!(invoke(root.path(), "ff0000,50,1").is_err());
+        assert!(!attr.exists());
     }
 }

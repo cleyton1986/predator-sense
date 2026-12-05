@@ -3,6 +3,7 @@ use crate::process::{process_running, spawn_reaped};
 use crate::i18n::Language;
 use crate::AppResult;
 use predator_sense_protocol::battery;
+use predator_sense_protocol::cover_logo;
 use predator_sense_protocol::helper::Action as HelperAction;
 use predator_sense_protocol::sunrex;
 use predator_sense_protocol::temp_limit;
@@ -346,6 +347,7 @@ pub(crate) fn run() -> AppResult {
 
     restore_lighting_with_retries(&config_path, &mut logger);
     reapply_sunrex_keyboard(&config_path, &mut logger);
+    reapply_wmi_cover_logo(&config_path, &mut logger);
 
     // Not an error on its own: the mode key below is an independent report
     // source on an entirely different device, and a model whose keyboard is
@@ -515,6 +517,7 @@ pub(crate) fn run() -> AppResult {
             reapply_temp_limit(&mut logger);
             restore_lighting_with_retries(&config_path, &mut logger);
             reapply_sunrex_keyboard(&config_path, &mut logger);
+            reapply_wmi_cover_logo(&config_path, &mut logger);
         }
         last_suspend_offset = current_suspend_offset;
 
@@ -2018,7 +2021,12 @@ fn reapply_lighting(config_path: &Path) -> AppResult<LightingRestore> {
         }
     };
     let has_dynamic_keyboard = !config.rgb_is_static && config.rgb_dynamic_last.is_some();
-    if config.rgb_static_zones.is_empty() && config.cover_logo.is_none() && !has_dynamic_keyboard {
+    let restore_ene_logo = config.cover_logo.is_some()
+        && !Path::new(thermal_profile::SYSFS_ROOT)
+            .join(cover_logo::SYSFS_ATTR)
+            .is_file();
+
+    if config.rgb_static_zones.is_empty() && !restore_ene_logo && !has_dynamic_keyboard {
         return Ok(LightingRestore::Done);
     }
     let Some(device) = find_enek5130() else {
@@ -2051,7 +2059,7 @@ fn reapply_lighting(config_path: &Path) -> AppResult<LightingRestore> {
             }
         }
     }
-    if targets.contains(&hardware::HID_TARGET_COVER_LOGO) {
+    if restore_ene_logo && targets.contains(&hardware::HID_TARGET_COVER_LOGO) {
         if let Some(saved) = &config.cover_logo {
             let capabilities = target_capabilities(&file, hardware::HID_TARGET_COVER_LOGO)?;
             if let Some(mut packet) = cover_logo_packet(saved, capabilities) {
@@ -2059,7 +2067,7 @@ fn reapply_lighting(config_path: &Path) -> AppResult<LightingRestore> {
             }
         }
     }
-    if discovery_failed && config.cover_logo.is_some() {
+    if discovery_failed && restore_ene_logo {
         Ok(LightingRestore::Incomplete)
     } else {
         Ok(LightingRestore::Done)
@@ -2097,6 +2105,106 @@ fn restore_lighting_with_retries(config_path: &Path, logger: &mut Logger) -> boo
         last_error.unwrap_or_else(|| "erro desconhecido".into())
     ));
     false
+}
+
+/// The static WMI logo state recorded by the GUI after successful application.
+fn wmi_logo_to_replay(config: &Config) -> Option<cover_logo::State> {
+    let saved = config.cover_logo.as_ref()?;
+
+    if saved.config.mode != SavedRgbMode::Static {
+        return None;
+    }
+
+    let enabled = saved.enabled && saved.config.brightness > 0;
+
+    Some(cover_logo::State {
+        rgb: [
+            saved.config.red,
+            saved.config.green,
+            saved.config.blue,
+        ],
+        brightness: if enabled {
+            saved.config.brightness.min(100)
+        } else {
+            0
+        },
+        enabled,
+    })
+}
+
+/// Restore only when the hardware differs, then verify the resulting state.
+/// The writer is supplied separately so this can be tested without hardware.
+fn restore_wmi_logo_at(
+    sysfs: &Path,
+    wanted: cover_logo::State,
+    write: impl FnOnce(&str) -> AppResult,
+) -> AppResult<bool> {
+    if !sysfs.join(cover_logo::SYSFS_ATTR).is_file() {
+        return Ok(false);
+    }
+
+    if cover_logo::State::read(sysfs) == Some(wanted) {
+        return Ok(false);
+    }
+
+    write(&wanted.wire_value())?;
+
+    if cover_logo::State::read(sysfs) != Some(wanted) {
+        return Err("WMI cover logo restoration: firmware readback mismatch".into());
+    }
+
+    Ok(true)
+}
+
+/// Restore the dedicated WMI cover logo at login and after suspend.
+/// An open GUI restores the active lighting setup itself.
+fn reapply_wmi_cover_logo(config_path: &Path, logger: &mut Logger) {
+    let sysfs = Path::new(thermal_profile::SYSFS_ROOT);
+
+    if !sysfs.join(cover_logo::SYSFS_ATTR).is_file()
+        || process_running(path::APPLICATION)
+    {
+        return;
+    }
+
+    let Some(wanted) = wmi_logo_to_replay(&load_config(config_path)) else {
+        return;
+    };
+
+    let result = restore_wmi_logo_at(sysfs, wanted, |value| {
+        // SAFETY: geteuid has no preconditions.
+        let mut command = if unsafe { libc::geteuid() } == 0 {
+            Command::new(path::HELPER)
+        } else {
+            let mut command = Command::new("pkexec");
+            command.arg(path::HELPER);
+            command
+        };
+
+        let status = command
+            .args([HelperAction::CoverLogo.as_str(), value])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| {
+                format!("WMI cover logo: helper não executou: {error}")
+            })?;
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("WMI cover logo: helper falhou ({status})"))
+        }
+    });
+
+    match result {
+        Ok(true) => logger.info(format!(
+            "WMI cover logo restaurado: {}",
+            wanted.wire_value()
+        )),
+        Ok(false) => {}
+        Err(error) => logger.error(error),
+    }
 }
 
 /// The per-key frame that puts back what the GUI's record says the PT14-51
@@ -2879,6 +2987,138 @@ mod tests {
                 "[<'up'>]",
                 "{}",
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod wmi_cover_logo_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn configured(mode: &str, brightness: u8, enabled: bool) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "cover_logo": {
+                "enabled": enabled,
+                "config": {
+                    "mode": mode,
+                    "brightness": brightness,
+                    "red": 36,
+                    "green": 0,
+                    "blue": 255
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn replays_saved_static_colour_and_off() {
+        assert_eq!(
+            wmi_logo_to_replay(&configured("Static", 50, true))
+                .unwrap()
+                .wire_value(),
+            "2400ff,50,1"
+        );
+
+        assert_eq!(
+            wmi_logo_to_replay(&configured("Static", 100, false))
+                .unwrap()
+                .wire_value(),
+            "2400ff,0,0"
+        );
+
+        assert_eq!(
+            wmi_logo_to_replay(&configured("Static", 0, true))
+                .unwrap()
+                .wire_value(),
+            "2400ff,0,0"
+        );
+    }
+
+    #[test]
+    fn unsupported_effects_and_missing_record_are_not_replayed() {
+        assert!(wmi_logo_to_replay(&Config::default()).is_none());
+
+        for mode in ["Breath", "Neon", "Wave"] {
+            assert!(wmi_logo_to_replay(
+                &configured(mode, 100, true)
+            ).is_none());
+        }
+    }
+
+    fn fixture(value: &str) -> (TempDir, PathBuf) {
+        let root = TempDir::new().unwrap();
+        let attr = root.path().join(cover_logo::SYSFS_ATTR);
+
+        fs::create_dir_all(attr.parent().unwrap()).unwrap();
+        fs::write(&attr, format!("{value}\n")).unwrap();
+
+        (root, attr)
+    }
+
+    #[test]
+    fn missing_hardware_is_not_written() {
+        let root = TempDir::new().unwrap();
+        let wanted = cover_logo::State::parse("2400ff,100,1").unwrap();
+
+        let result = restore_wmi_logo_at(root.path(), wanted, |_| {
+            panic!("must not write without a logo attribute");
+        });
+
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn matching_firmware_state_is_not_written_again() {
+        let (root, _) = fixture("2400ff,100,1");
+        let wanted = cover_logo::State::parse("2400ff,100,1").unwrap();
+
+        let result = restore_wmi_logo_at(root.path(), wanted, |_| {
+            panic!("must not write when hardware already matches");
+        });
+
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn restores_and_verifies_changed_firmware_state() {
+        let (root, attr) = fixture("ff0000,100,1");
+        let wanted = cover_logo::State::parse("2400ff,50,1").unwrap();
+
+        let result = restore_wmi_logo_at(root.path(), wanted, |value| {
+            assert_eq!(value, "2400ff,50,1");
+
+            fs::write(&attr, format!("{value}\n"))
+                .map_err(|error| error.to_string())
+        });
+
+        assert!(result.unwrap());
+        assert_eq!(cover_logo::State::read(root.path()), Some(wanted));
+    }
+
+    #[test]
+    fn successful_helper_with_wrong_readback_is_a_failure() {
+        let (root, _) = fixture("ff0000,100,1");
+        let wanted = cover_logo::State::parse("2400ff,100,1").unwrap();
+
+        let result = restore_wmi_logo_at(root.path(), wanted, |_| Ok(()));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn failed_helper_is_reported() {
+        let (root, _) = fixture("ff0000,100,1");
+        let wanted = cover_logo::State::parse("2400ff,100,1").unwrap();
+
+        let result = restore_wmi_logo_at(root.path(), wanted, |_| {
+            Err("simulated helper failure".into())
+        });
+
+        assert_eq!(
+            result.unwrap_err(),
+            "simulated helper failure"
         );
     }
 }

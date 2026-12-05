@@ -437,6 +437,8 @@ pub mod helper {
         /// Write-only here: both that attribute and `thermal_profile_supported`
         /// are world-readable, so the app reads them directly.
         ThermalProfile,
+        /// Set the dedicated rear cover logo colour and brightness.
+        CoverLogo,
         /// Reapply the last thermal profile at boot. The firmware resets its
         /// index on every power cycle - on a PHN16-73 to one it then refuses to
         /// be set back to - so without this the profile is lost every reboot.
@@ -495,7 +497,7 @@ pub mod helper {
     }
 
     impl Action {
-        pub const ALL: [Self; 52] = [
+        pub const ALL: [Self; 53] = [
             Self::ApplyCpuProfile,
             Self::SetGovernor,
             Self::SetEpp,
@@ -539,6 +541,7 @@ pub mod helper {
             Self::ChiconyEffectRead,
             Self::ModeCycle,
             Self::ThermalProfile,
+            Self::CoverLogo,
             Self::BootReapplyThermal,
             Self::TempLimitCaps,
             Self::TempLimit,
@@ -595,6 +598,7 @@ pub mod helper {
                 "chicony-effect-read" => Some(Self::ChiconyEffectRead),
                 "mode-cycle" => Some(Self::ModeCycle),
                 "thermal-profile" => Some(Self::ThermalProfile),
+                "cover-logo" => Some(Self::CoverLogo),
                 "boot-reapply-thermal" => Some(Self::BootReapplyThermal),
                 "temp-limit-caps" => Some(Self::TempLimitCaps),
                 "temp-limit" => Some(Self::TempLimit),
@@ -653,6 +657,7 @@ pub mod helper {
                 Self::ChiconyEffectRead => "chicony-effect-read",
                 Self::ModeCycle => "mode-cycle",
                 Self::ThermalProfile => "thermal-profile",
+                Self::CoverLogo => "cover-logo",
                 Self::BootReapplyThermal => "boot-reapply-thermal",
                 Self::TempLimitCaps => "temp-limit-caps",
                 Self::TempLimit => "temp-limit",
@@ -710,6 +715,7 @@ pub mod helper {
                 Self::ChiconyEffectRead => 0,
                 Self::ModeCycle => 2,
                 Self::ThermalProfile => 1,
+                Self::CoverLogo => 1,
                 Self::BootReapplyThermal => 1,
                 Self::TempLimitCaps => 0,
                 Self::TempLimit => 2,
@@ -769,6 +775,7 @@ pub mod helper {
                 Self::ChiconyEffectRead => "chicony-effect-read",
                 Self::ModeCycle => "mode-cycle AC|skip BATTERY|skip",
                 Self::ThermalProfile => "thermal-profile INDEX",
+                Self::CoverLogo => "cover-logo RRGGBB,BRIGHTNESS,0|1",
                 Self::BootReapplyThermal => "boot-reapply-thermal USER_HOME",
                 Self::TempLimitCaps => "temp-limit-caps",
                 Self::TempLimit => "temp-limit CELSIUS BOUND",
@@ -3551,3 +3558,5 @@ mod keyboard_tests {
 pub mod sunrex;
 
 pub mod ec_lighting;
+
+pub mod cover_logo;
