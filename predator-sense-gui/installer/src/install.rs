@@ -1554,25 +1554,16 @@ impl Installer {
         let unit_dir = self.user.home.join(USER_SYSTEMD_DIR);
         fs::create_dir_all(&unit_dir)
             .map_err(|error| format!("falha ao criar {}: {error}", unit_dir.display()))?;
-        let hotkey_unit = format!(
-            "[Unit]\n\
-             Description={}\n\
-             After=graphical-session.target\n\
-             PartOf=graphical-session.target\n\
-             StartLimitIntervalSec={}\n\
-             StartLimitBurst={}\n\n\
-             [Service]\n\
-             ExecStart={}\n\
-             Restart=on-failure\n\
-             RestartSec={}\n\n\
-             [Install]\n\
-             WantedBy=xdg-desktop-autostart.target\n",
-            service::HOTKEY_DESCRIPTION,
-            timing::SERVICE_START_LIMIT_INTERVAL_SECS,
-            timing::SERVICE_START_LIMIT_BURST,
-            path::HOTKEY,
-            timing::SERVICE_RESTART_SECS,
-        );
+        let use_graphical_autostart = graphical_autostart_available(|target| {
+            self.run_as_user_quiet(
+                command::SYSTEMCTL,
+                ["--user", "is-active", target],
+                None,
+            )
+            .is_ok()
+        });
+
+        let hotkey_unit = hotkey_service_unit(use_graphical_autostart);
         write_text(
             &unit_dir.join(path::HOTKEY_UNIT),
             &hotkey_unit,
@@ -1603,11 +1594,20 @@ impl Installer {
         if let Err(error) = self.run_as_user(command::SYSTEMCTL, ["--user", "daemon-reload"], None)
         {
             eprintln!("    {YELLOW}aviso: systemd --user indisponível: {error}{RESET}");
-        } else if let Err(error) = self.run_as_user(
-            command::SYSTEMCTL,
-            ["--user", "enable", "--now", path::HOTKEY_UNIT],
-            None,
-        ) {
+        } else if let Err(error) = self
+            .run_as_user(
+                command::SYSTEMCTL,
+                ["--user", "reenable", path::HOTKEY_UNIT],
+                None,
+            )
+            .and_then(|_| {
+                self.run_as_user(
+                    command::SYSTEMCTL,
+                    ["--user", "start", path::HOTKEY_UNIT],
+                    None,
+                )
+            })
+        {
             eprintln!(
                 "    {YELLOW}aviso: o serviço de hotkey iniciará no próximo login: {error}{RESET}"
             );
@@ -1654,6 +1654,47 @@ impl Installer {
         run(command::SYSTEMCTL, ["daemon-reload"])?;
         run(command::SYSTEMCTL, BOOT_UNIT_ENABLE_ARGUMENTS)
     }
+}
+
+/// Only use graphical autostart when the current desktop actually
+/// activates both session targets. Preserve the existing startup
+/// mechanism for desktops without this integration and console installs.
+fn graphical_autostart_available(
+    mut target_is_active: impl FnMut(&str) -> bool,
+) -> bool {
+    target_is_active("graphical-session.target")
+        && target_is_active("xdg-desktop-autostart.target")
+}
+
+fn hotkey_service_unit(use_graphical_autostart: bool) -> String {
+    let (session_binding, target) = if use_graphical_autostart {
+        (
+            "PartOf=graphical-session.target\n",
+            "xdg-desktop-autostart.target",
+        )
+    } else {
+        ("", "default.target")
+    };
+
+    format!(
+        "[Unit]\n\
+         Description={}\n\
+         After=graphical-session.target\n\
+         {session_binding}\
+         StartLimitIntervalSec={}\n\
+         StartLimitBurst={}\n\n\
+         [Service]\n\
+         ExecStart={}\n\
+         Restart=on-failure\n\
+         RestartSec={}\n\n\
+         [Install]\n\
+         WantedBy={target}\n",
+        service::HOTKEY_DESCRIPTION,
+        timing::SERVICE_START_LIMIT_INTERVAL_SECS,
+        timing::SERVICE_START_LIMIT_BURST,
+        path::HOTKEY,
+        timing::SERVICE_RESTART_SECS,
+    )
 }
 
 fn modules_load_config() -> String {
@@ -2452,6 +2493,55 @@ mod tests {
             "required failure"
         );
         assert!(apply_module_load_policy(optional, Err("device unavailable".into())).is_ok());
+    }
+
+    #[test]
+    fn graphical_autostart_requires_both_session_targets() {
+        for (graphical, autostart) in [
+            (true, true),
+            (true, false),
+            (false, true),
+            (false, false),
+        ] {
+            let available = graphical_autostart_available(|target| match target {
+                "graphical-session.target" => graphical,
+                "xdg-desktop-autostart.target" => autostart,
+                _ => panic!("unexpected target: {target}"),
+            });
+
+            assert_eq!(available, graphical && autostart);
+        }
+    }
+
+    #[test]
+    fn hotkey_unit_follows_the_graphical_session_when_supported() {
+        let unit = hotkey_service_unit(true);
+
+        assert!(unit.lines().any(|line| {
+            line == "After=graphical-session.target"
+        }));
+
+        assert!(unit.lines().any(|line| {
+            line == "PartOf=graphical-session.target"
+        }));
+
+        assert!(unit.lines().any(|line| {
+            line == "WantedBy=xdg-desktop-autostart.target"
+        }));
+
+        assert!(!unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn hotkey_unit_preserves_legacy_startup_without_graphical_autostart() {
+        let unit = hotkey_service_unit(false);
+
+        assert!(unit.lines().any(|line| {
+            line == "WantedBy=default.target"
+        }));
+
+        assert!(!unit.contains("PartOf="));
+        assert!(!unit.contains("WantedBy=xdg-desktop-autostart.target"));
     }
 
     #[test]
