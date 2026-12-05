@@ -1193,3 +1193,38 @@ six seconds per mode: modes `0x00`,`0x08`,`0x02`,`0x09` gave luminance 12.1-13.2
 px (noise), and modes `0x0a`,`0x10`,`0x20`,`0x28`,`0x57` darkened the panel to
 luminance ~1.0. So mode bytes change the panel's *state* — including off — but no
 mode tried produced a repeating luminance or pattern change.
+
+## 21. The front strip and hand rest are zone `0x01` of the strip chip, and they already work
+
+With the lid raised and the room dark, one write per colour, measured in the
+region the photographs place the bar at (`x 660..835, y 545..615`):
+
+| write to `0d62:a21a`, zone `0x01` | region R/G/B px | what the photograph shows |
+|---|---|---|
+| red `14 01 05 ff 00 00 00` + static | 4441 / 0 / 0 | the bar bright red (`evidence/zone1-red.jpg`) |
+| green `14 01 05 00 ff 00 00` + static | 0 / 2625 / 0 | the bar green, **plus a second segment above it** (`evidence/strip-green.jpg`) |
+| blue `14 01 05 00 00 ff 00` + static | 0 / 0 / 6109, mean `(2,93,204)` | the bar blue (`evidence/strip-blue2.jpg`) |
+| `08 05 01 05 00 40 01` + `08 00 01 05 00 40 01` | 0 / 0 / 0 | dark |
+
+Owner's observation matches the picture: the **front strip and the hand rest are
+the same device**, and one zone lights both — the long bar and the short segment
+above it. Zones `0x00` and `0x02` produce nothing in that region, and the rear
+ring is not in this view, so which zone it is remains unattributed.
+
+**Consequence for the app:** the existing `set_strip` writes zones `0x00`,
+`0x01`, `0x02` with the chosen colour, brightness and effect — so the Lighting →
+*Light bar* page **already drives the front strip and hand rest** on this
+chassis, at the user's colour, and `Off` extinguishes it. What is missing is not
+function but **granularity**: the rear ring and the front strip move together,
+while the official app's model file lists them as two devices
+(`AcerUSBInfiniteRing Device` and `AcerUSBLightBar Device`). The next step is a
+per-light split — one zone selection per light — not new bytes.
+
+**Two method notes.** (1) The "cycling light" seen in an earlier arm was
+**not the laptop**: with every zone of the chip written off, the region kept
+cycling R/G/B at the same amplitude, so the animation reading was a room object.
+The control that exposed it was writing all zones off *before* attributing
+anything. (2) A colour write measured as zero can be the region mask, not the
+device: blue read `0 / 0 / 0` on the first pass and `6,109` blue px once the box
+was widened — the bar's glow is wider than its core, and a mask tuned to a
+different colour's footprint reports a false null.
