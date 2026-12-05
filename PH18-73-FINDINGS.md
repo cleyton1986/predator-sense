@@ -1988,3 +1988,11 @@ windows, and the official app drives its bar animations as a host-side lamp stre
 currently offers effect tiles that, on a PH18-73, hold a colour. The honest options are to
 drop those tiles for this chassis (as `Wave` was dropped from the logo page) or to implement
 the lamp layer; the first is a one-line list change, the second is its own lane.
+
+**Bar animation tiles dropped on this chassis (the owner's decision, 2026-12-05 22:4x).**
+`LightBarMode::available()` on a USB-strip chassis whose modes were measured inert - now a
+named list, `STRIP_ANIMATION_INERT_MODELS = ["PH18-73"]` - returns `Static` and `Off` only,
+and `write_strip` resolves a **stored** animated mode to `Static` with one log line, because
+the hotkey/boot replay would otherwise put a rainbow on the rear edge behind a user who can
+no longer choose it in the page. The tiles are gone, the frames they would have sent are
+never sent, and the reason is the §34 measurement rather than a preference.

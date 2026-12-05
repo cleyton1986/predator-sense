@@ -475,9 +475,28 @@ fn no_bar_error() -> String {
 /// zone, brightness and effect only, so the bar's speed control does nothing
 /// on this chassis (recorded in `PH18-73-FINDINGS.md`, not papered over).
 fn write_strip(state: &LightBarState) -> Result<(), String> {
+    // A stored animation on a chassis where the strip's mode bytes are measured
+    // inert (§34) is not a look the device can hold: an animated byte at `0x5D`
+    // starts a rainbow that ignores the colour written with it. The tiles are gone
+    // from the page, but a config saved before this - or replayed by the hotkey
+    // service after a resume - still resolves to a solid colour rather than a
+    // surprise the user cannot see themselves causing.
+    let mode = if crate::hardware::sysinfo::product_matches(STRIP_ANIMATION_INERT_MODELS) {
+        match state.mode {
+            LightBarMode::Static | LightBarMode::Off => state.mode,
+            _ => {
+                crate::hardware::applog::info(
+                    "strip animation stored, not delivered on this chassis: writing Static",
+                );
+                LightBarMode::Static
+            }
+        }
+    } else {
+        state.mode
+    };
     crate::hardware::magic_rgb::set_strip(
         LightBarMode::strip_light_for(state),
-        state.mode.strip_effect(),
+        mode.strip_effect(),
         state.brightness,
         state.red,
         state.green,
@@ -597,6 +616,30 @@ pub fn effects_are_unseen(transport: Option<Transport>) -> bool {
 /// lamp" (`PH18-73-FINDINGS.md` §13); it is not implemented, because a frame
 /// this code cannot attest and nobody has watched is not a feature.
 fn strip_modes() -> Vec<LightBarMode> {
+    strip_tiles(crate::hardware::sysinfo::product_matches(
+        STRIP_ANIMATION_INERT_MODELS,
+    ))
+}
+
+/// Chassis on which no strip mode byte was ever seen to move the bar.
+///
+/// Measured twice on a PH18-73: §23 re-ran every offered mode against the static
+/// write as the positive control across two 3 s windows and nothing beat it, and
+/// §34 scored the writes on the rear edge's own pixels - an effect frame at the
+/// whole-bar selector `0x5D` puts a **running rainbow** there (1802 lit px, 186°
+/// of hue spread) that **ignores the colour** written with it, at mode `0x00` and
+/// at the logo chip's `0x01` alike. The vendor animates these lights as a
+/// host-side lamp stream over the interface's output report (§13), which this
+/// branch does not implement. So on this machine the page offers the two bytes the
+/// device actually obeys, rather than twelve tiles that hold a colour and advertise
+/// motion.
+pub const STRIP_ANIMATION_INERT_MODELS: &[&str] = &["PH18-73"];
+
+/// The split-out list, so the rule is testable without reading DMI.
+fn strip_tiles(animation_inert: bool) -> Vec<LightBarMode> {
+    if animation_inert {
+        return vec![LightBarMode::Static, LightBarMode::Off];
+    }
     let mut modes: Vec<LightBarMode> = LightBarMode::ALL
         .into_iter()
         .chain(LightBarMode::EXTENDED)
@@ -1134,7 +1177,7 @@ mod tests {
     // offered five modes because four of the app's names had no id in the
     // driver class's records - records whose numbers turn out to be zones.
     fn the_strip_page_offers_the_app_mode_table() {
-        let modes = strip_modes();
+        let modes = strip_tiles(false);
         assert_eq!(
             modes,
             vec![
@@ -1167,6 +1210,21 @@ mod tests {
         for mode in LightBarMode::ALL.iter().chain(LightBarMode::EXTENDED.iter()) {
             assert!(modes.contains(mode), "{mode:?} should be offered on the strip");
         }
+    }
+
+    #[test]
+    fn a_measured_inert_chassis_offers_only_the_two_bytes_the_strip_obeys() {
+        // §23 found no strip mode beating the static control across two 3 s
+        // windows; §34 scored the same writes on the rear edge's own pixels and
+        // found an effect frame at `0x5D` producing a 186° rainbow that ignores
+        // the colour. Tiles the device cannot deliver are the class of bug issue
+        // #106 is made of, so on that chassis the page offers Static and Off.
+        let modes = strip_tiles(true);
+        assert_eq!(modes, vec![LightBarMode::Static, LightBarMode::Off]);
+        assert!(
+            STRIP_ANIMATION_INERT_MODELS.contains(&"PH18-73"),
+            "the gate is the chassis where this was measured, not every USB strip"
+        );
     }
 
     #[test]
