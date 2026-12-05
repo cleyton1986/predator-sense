@@ -1437,3 +1437,25 @@ is: **on this chassis no mode byte is seen animating either bar** — they light
 in the colour and brightness asked for, and hold. If the official app moves these
 lights, the mechanism is the host-driven dynamic-lighting stream (§13, §20) rather
 than the mode byte, and that is a layer this branch does not implement.
+
+**The idle cycle and the two bars (2026-12-05 15:1x).** With two chips addressable,
+`LightBarState::strip_select` leaked into a place it shouldn't govern: `blank()`
+(the idle-timeout dark, and the exit look) wrote through the *saved* selection, so
+a user on "front only" would idle the machine and leave the rear bar running — and
+the reverse. Blanking is not a look the user chose a target for; it is the app
+stopping the light it drives. Fixed in both directions, so the pair stays
+consistent: `blank_state` forces both bars for the strip transport, and
+`unblank_through` restores through `both_bars` — otherwise the bar the user is not
+currently editing would go dark at idle and never come back. A cell asserts the
+pair (`blank_and_unblank_address_the_same_bars_when_a_look_targets_one`), and its
+first version failed for the right reason: with a *drawing* renderer the relight
+goes through the renderer and the writer never runs, which is the split the
+neighbouring cells already document.
+
+**Diagnostics said the wrong thing to a maintainer.** `--report` printed
+`USB strip (rear)` for the `a2xx` node — §23 showed that node is the **front**
+strip and hand rest, and the rear bar is a different chip. Now the report names
+`USB front strip and hand rest`, `USB rear bar` and `USB cover logo`, prints the
+rear-bar node only where it is bar-capable, and adds a line when the rear bar and
+the logo share a node, so the repeated `/dev/hidrawN` reads as a fact about the
+chip rather than a bug in the report.

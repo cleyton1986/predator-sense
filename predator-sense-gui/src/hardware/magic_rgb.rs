@@ -380,6 +380,15 @@ pub fn is_strip_chip_present(chip: darfon::StripChip) -> bool {
     strip_chip_node(chip).is_some()
 }
 
+/// The node the **rear** bar is addressed on, for the diagnostics report: a
+/// logo-class chip that is bar-capable (`darfon::BAR_CAPABLE_LOGO_PRODUCTS`).
+/// On a PH18-73 this is the same node as the cover logo - one chip carries both
+/// lights - and it is a different node from [`ring_node`], which carries the
+/// front strip (findings §23).
+pub fn rear_bar_node() -> Option<PathBuf> {
+    strip_chip_node(darfon::StripChip::Logo)
+}
+
 /// Which node the app would actually write for each device kind, as the
 /// diagnostics report shows it. Sysfs only: nothing is opened here.
 pub fn keyboard_node() -> Option<PathBuf> {

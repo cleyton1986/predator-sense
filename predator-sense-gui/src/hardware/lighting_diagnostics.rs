@@ -478,6 +478,10 @@ pub struct DetectionSummary {
     pub bar_transport: Option<&'static str>,
     /// The node a strip write would go to.
     pub strip_node: Option<String>,
+    /// The node the rear bar is written on - a bar-capable logo chip. None on a
+    /// chassis without one; on the PH18-73 it is the same node as `logo_node`,
+    /// because one chip carries the logo and that bar.
+    pub rear_bar_node: Option<String>,
     /// The node a cover-logo write would go to.
     pub logo_node: Option<String>,
     /// The node a keyboard write would go to.
@@ -493,6 +497,7 @@ pub fn detect_for_report() -> DetectionSummary {
     DetectionSummary {
         bar_transport: crate::hardware::light_bar::transport().map(|t| t.label()),
         strip_node: shown(crate::hardware::magic_rgb::ring_node()),
+        rear_bar_node: shown(crate::hardware::magic_rgb::rear_bar_node()),
         logo_node: shown(crate::hardware::magic_rgb::logo_node()),
         keyboard_node: shown(crate::hardware::magic_rgb::keyboard_node()),
         hid_rgb_present: crate::hardware::hid_rgb::is_available(),
@@ -507,11 +512,21 @@ fn format_detection(summary: &DetectionSummary, out: &mut String) {
         summary.bar_transport.unwrap_or("no transport it can reach")
     );
     for (label, node) in [
-        ("USB strip (rear)", &summary.strip_node),
+        ("USB front strip and hand rest", &summary.strip_node),
+        ("USB rear bar", &summary.rear_bar_node),
         ("USB cover logo", &summary.logo_node),
         ("USB keyboard", &summary.keyboard_node),
     ] {
         let _ = writeln!(out, "  {label}: {}", node.as_deref().unwrap_or("(no device)"));
+    }
+    if summary.rear_bar_node.is_some() && summary.rear_bar_node == summary.logo_node {
+        // Not a duplicate line: on this chassis one Darfon chip carries the lid
+        // logo *and* the rear bar, while the front strip is a second chip
+        // (`PH18-73-FINDINGS.md` §23). Saying so beats a reader assuming a bug.
+        let _ = writeln!(
+            out,
+            "    (the rear bar and the cover logo share that node; the front strip is a different chip)"
+        );
     }
     let _ = writeln!(
         out,
@@ -838,6 +853,7 @@ mod tests {
             &DetectionSummary {
                 bar_transport: Some("USB strip (no WMI node on this chassis)"),
                 strip_node: Some("/dev/hidraw5".into()),
+                rear_bar_node: Some("/dev/hidraw9".into()),
                 logo_node: Some("/dev/hidraw9".into()),
                 keyboard_node: Some("/dev/hidraw3".into()),
                 hid_rgb_present: true,
@@ -850,6 +866,18 @@ mod tests {
         );
         assert!(out.contains("/dev/hidraw5"), "{out}");
         assert!(out.contains("/dev/hidraw9"), "{out}");
+        // The two bars are named as two lights, and the strip chip is not
+        // labelled the rear one - that was the wrong claim this module used to
+        // print, and a report is what a maintainer triages from.
+        assert!(
+            out.contains("USB front strip and hand rest") && out.contains("USB rear bar"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("USB strip (rear)"),
+            "the old label called the front chip the rear bar: {out}"
+        );
+        assert!(out.contains("share that node"), "{out}");
         assert!(out.contains("needs --probe"), "{out}");
 
         // A machine the app cannot drive says so plainly.

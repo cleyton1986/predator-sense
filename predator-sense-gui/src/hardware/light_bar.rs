@@ -610,9 +610,15 @@ fn strip_modes() -> Vec<LightBarMode> {
 /// controller moving.
 fn blank_state(saved: LightBarState, transport: Transport) -> LightBarState {
     if transport == Transport::UsbStrip {
+        // Blank is not a look the user chose a target for - it is the app
+        // stopping the light it drives, at idle or on quit. The bar selection
+        // picks which bar a colour or mode lands on; honouring it here would
+        // leave the other bar animating behind a blanked one (§23: they are two
+        // chips, so one Off frame does not reach both).
         return LightBarState {
             mode: LightBarMode::Off,
             brightness: 0,
+            strip_select: STRIP_BOTH,
             ..saved
         };
     }
@@ -711,6 +717,17 @@ fn unblank_checked() -> Result<(), String> {
 }
 
 /// [`unblank_checked`] with its renderer, flag and writer passed in, for the tests.
+/// The bar choice scopes a look the user is editing; it must not scope the idle
+/// cycle. [`blank_state`] darkens every bar this app can reach, so the restore
+/// addresses every bar it darkened - otherwise the one the user is not currently
+/// editing stays off until they notice and re-apply it by hand.
+fn both_bars(state: &LightBarState) -> LightBarState {
+    LightBarState {
+        strip_select: STRIP_BOTH,
+        ..*state
+    }
+}
+
 fn unblank_through(
     renderer: &LightingRenderer,
     blanking: &Blanking,
@@ -724,7 +741,7 @@ fn unblank_through(
     blanking.set(false, || {
         crate::hardware::blanking::unblank_drawn(
             || renderer.unblank(Light::Bar),
-            || write(&on_wire(&saved, transport)),
+            || write(&both_bars(&on_wire(&saved, transport))),
         )
     })
 }
@@ -744,6 +761,37 @@ mod tests {
                 brightness: 70,
                 ..LightBarState::default()
             }
+        }
+
+        #[test]
+        fn blank_and_unblank_address_the_same_bars_when_a_look_targets_one() {
+            use predator_sense_protocol::darfon::StripLight;
+            let blanking = Blanking::new();
+            let one_bar = LightBarState {
+                strip_select: STRIP_REAR,
+                ..saved()
+            };
+            let seen = RefCell::new(Vec::new());
+            let mut write = |state: &LightBarState| {
+                seen.borrow_mut().push(LightBarMode::strip_light_for(state));
+                Ok(())
+            };
+            // Not a drawing renderer: when the renderer owns the bar, its frame
+            // is the relight and this writer sees nothing - the neighbouring
+            // cells show that split. Here the app writes, so both halves land.
+            let idle = testing::renderer();
+            assert!(
+                blank_through(&idle, &blanking, one_bar, Transport::UsbStrip, &mut write).is_ok()
+            );
+            blanking.record(true);
+            assert!(
+                unblank_through(&idle, &blanking, one_bar, Transport::UsbStrip, &mut write).is_ok()
+            );
+            assert_eq!(
+                *seen.borrow(),
+                [StripLight::All, StripLight::All],
+                "whatever blank darkened, unblank brings back"
+            );
         }
 
         #[test]
@@ -1030,6 +1078,25 @@ mod tests {
         assert_eq!(state.strip_select, STRIP_BOTH, "no stored number: both bars");
         assert_eq!(state.mode, LightBarMode::Static);
         assert_eq!(state.direction, 2, "the keys that were there are still read");
+    }
+
+    #[test]
+    fn blanking_reaches_both_bars_even_when_a_look_was_addressed_to_one() {
+        use predator_sense_protocol::darfon::StripLight;
+        let saved = LightBarState {
+            strip_select: STRIP_REAR,
+            ..LightBarState::default()
+        };
+        assert_eq!(
+            LightBarMode::strip_light_for(&saved),
+            StripLight::RearBar,
+            "the user's choice is honoured for a look"
+        );
+        assert_eq!(
+            LightBarMode::strip_light_for(&blank_state(saved, Transport::UsbStrip)),
+            StripLight::All,
+            "but blanking stops the light the app drives, on both chips"
+        );
     }
 
     #[test]
