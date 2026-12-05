@@ -133,7 +133,11 @@ pub const PALETTE_COLOUR_KEYS: [&str; 7] = [
 ];
 
 /// The Darfon logo's effects, in its page's order (Off is its own tile, last).
-pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 4] = [LogoEffect::Static, LogoEffect::Breathing, LogoEffect::Snake, LogoEffect::Wave];
+/// The Darfon cover logo's effects as this chassis answers them. `Snake` (`0x03`)
+/// was watched cycling colour on a PH18-73 by its owner on 2026-12-05; `Wave`
+/// (`0x04`) lights the logo but shows no animation on the same machine, so it is
+/// not offered - the variant stays for configs that already hold it.
+pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 3] = [LogoEffect::Static, LogoEffect::Breathing, LogoEffect::Snake];
 
 /// The Helios 300 keyboard's Static, the one effect its page and the reference design show no speed
 /// for.
@@ -2036,15 +2040,11 @@ mod tests {
                 Tile::MagicLogo(Some(LogoEffect::Static)),
                 Tile::MagicLogo(Some(LogoEffect::Breathing)),
                 Tile::MagicLogo(Some(LogoEffect::Snake)),
-                Tile::MagicLogo(Some(LogoEffect::Wave)),
                 Tile::MagicLogo(None)
             ]
         );
         let labels: Vec<&str> = darfon.iter().map(|t| t.label_key()).collect();
-        assert_eq!(
-            labels,
-            ["static_mode", "breath", "snake", "wave", "light_bar_off"]
-        );
+        assert_eq!(labels, ["static_mode", "breath", "snake", "light_bar_off"]);
         let icons: Vec<TileIcon> = darfon.iter().map(|t| t.icon()).collect();
         assert_eq!(
             icons,
@@ -2052,10 +2052,12 @@ mod tests {
                 TileIcon::Effect("lighting-static-symbolic"),
                 TileIcon::Neutral,
                 TileIcon::Neutral,
-                TileIcon::Neutral,
                 TileIcon::Effect("lighting-off-symbolic")
             ]
         );
+        // `Wave` is deliberately absent: on a PH18-73 it lights the logo but shows
+        // no animation (owner-observed 2026-12-05), and a tile that promises motion
+        // the device will not produce is the bug issue #106 is full of.
         // Key coverage across the language tables is not asserted here — the
         // i18n module has no per-language lookup to test against. `snake` was
         // added beside `breath` in each of the nine tables (counted: 9 each).

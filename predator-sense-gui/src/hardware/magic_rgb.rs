@@ -223,13 +223,13 @@ pub enum LogoEffect {
     /// 2026-12-05), which is what "cover logo breathing does not work, instead
     /// stays off" reported. Kept for the models the app has run it on.
     Breathing,
-    /// `0x03` - lights the logo (watched). An earlier pass saw the colour move
-    /// through the hue range on this byte; two re-runs under the corrected
-    /// design (90-frame windows, static as the control) did not reproduce it,
-    /// but neither re-run held a valid positive control, so this is recorded as
-    /// **unconfirmed**, not as refuted - see findings §23.
+    /// `0x03` - **animates**: the logo's colour cycles on a PH18-73, seen by the
+    /// owner on 2026-12-05 (the camera could not resolve it, findings §23, and a
+    /// direct look on the machine can).
     Snake,
-    /// `0x04` - same status and same signature as `Snake`.
+    /// `0x04` - lights the logo but shows **no animation** on the same machine
+    /// and machine state, so the page no longer offers it; kept because a config
+    /// written when it was offered still has to parse.
     Wave,
 }
 
