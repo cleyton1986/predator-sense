@@ -404,15 +404,6 @@ impl LightBarMode {
         }
     }
 
-    /// The light a strip setting is addressed to. `0` is both - what every
-    /// chassis did before the two bars were found to sit on two different chips
-    /// (`PH18-73-FINDINGS.md` §23) - `1` the front strip and hand rest (zone
-    /// `0x01` of the strip chip, §21), `2` the bar along the rear edge (zone
-    /// `0x5D` of the logo chip, §23). A chassis that answers on one chip ignores
-    /// the choice, because there is nothing else to address.
-    pub fn strip_light() -> predator_sense_protocol::darfon::StripLight {
-        predator_sense_protocol::darfon::StripLight::All
-    }
 
 }
 

@@ -377,7 +377,7 @@ pub fn is_ring_available() -> bool {
 /// lookup `set_strip` performs per group, exposed so the page can ask whether a
 /// chassis has two bars to choose between before offering the choice.
 pub fn is_strip_chip_present(chip: darfon::StripChip) -> bool {
-    find_hidraw(chip_device(chip)).is_some()
+    strip_chip_node(chip).is_some()
 }
 
 /// Which node the app would actually write for each device kind, as the
@@ -411,16 +411,32 @@ fn strip_frames(
     effect: darfon::StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
-) -> Vec<(DeviceKind, Vec<[u8; REPORT_LEN]>)> {
+) -> Vec<(darfon::StripChip, Vec<[u8; REPORT_LEN]>)> {
     darfon::strip_command(light, effect, brightness, color)
         .into_iter()
         .map(|write| {
             (
-                chip_device(write.chip),
+                write.chip,
                 write.frames.iter().map(|content| with_report_id(*content)).collect(),
             )
         })
         .collect()
+}
+
+/// The node a bar address is written to, checked against the products the bar
+/// grammar was actually measured on. The device *class* lookup is not enough:
+/// `DeviceKind::Logo` finds any Darfon logo chip, and on one that carries no
+/// bar those frames are at best ignored and at worst the logo's own per-lamp
+/// colour report (`darfon::BAR_CAPABLE_LOGO_PRODUCTS`, findings §23).
+fn strip_chip_node(chip: darfon::StripChip) -> Option<PathBuf> {
+    strip_chip_node_in(Path::new("/sys/class/hidraw"), Path::new("/dev"), chip)
+}
+
+/// [`strip_chip_node`] over a planted sysfs tree, so a chassis with a logo chip
+/// that carries no bar is testable without one.
+fn strip_chip_node_in(class: &Path, dev: &Path, chip: darfon::StripChip) -> Option<PathBuf> {
+    let (path, product) = find_in_class(class, dev, chip_device(chip))?;
+    chip.products().contains(&product).then_some(path)
 }
 
 /// Which of this module's device lookups finds the node a strip address lives
@@ -457,13 +473,17 @@ pub fn set_strip(
     let groups = strip_frames(light, effect, brightness_pct, (red, green, blue));
     let mut last_error = None;
     let mut written = 0usize;
-    for (kind, frames) in groups {
-        match open(kind) {
-            Ok((file, path)) => match send_sequence(kind, &file, &path, &frames) {
-                Ok(()) => written += 1,
+    for (chip, frames) in groups {
+        let kind = chip_device(chip);
+        match strip_chip_node(chip) {
+            Some(path) => match open_node(kind, &path) {
+                Ok(file) => match send_sequence(kind, &file, &path, &frames) {
+                    Ok(()) => written += 1,
+                    Err(error) => last_error = Some(error),
+                },
                 Err(error) => last_error = Some(error),
             },
-            Err(error) => last_error = Some(error),
+            None => last_error = Some(format!("no bar-capable {:?} node", kind)),
         }
     }
     if written == 0 {
@@ -1348,6 +1368,41 @@ mod tests {
     }
 
     #[test]
+    fn a_logo_chip_that_carries_no_bar_is_never_written_to_as_a_bar() {
+        // The class lookup finds any Darfon logo chip; the bar grammar has only
+        // been measured on `A01A`. On a chassis whose logo is `BA51` next to a
+        // strip chip, a bar write aimed at "the logo chip" would land on a logo
+        // device - and `14 01 …` there is a per-lamp colour frame (findings
+        // §23). So the bar lookup checks the product, not just the class.
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        plant_interface(&class, &dev, "hidraw1", 0xA21A, STRIP_PAGE);
+        let logo_only = plant_interface(&class, &dev, "hidraw2", 0xBA51, STRIP_PAGE);
+        assert_eq!(
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Strip),
+            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            "the strip chip is addressed as before"
+        );
+        assert_eq!(
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Logo),
+            None,
+            "the `BA51` node is a logo, not a bar: {logo_only:?}"
+        );
+
+        // Same chassis with the product that was measured: now it is addressable.
+        let scratch2 = tempfile::tempdir().unwrap();
+        let class2 = scratch2.path().join("class");
+        let dev2 = scratch2.path().join("dev");
+        plant_interface(&class2, &dev2, "hidraw1", 0xA21A, STRIP_PAGE);
+        let bar_capable = plant_interface(&class2, &dev2, "hidraw3", 0xA01A, STRIP_PAGE);
+        assert_eq!(
+            strip_chip_node_in(&class2, &dev2, darfon::StripChip::Logo),
+            Some(bar_capable)
+        );
+    }
+
+    #[test]
     fn the_strip_sequence_is_the_one_the_device_echoed_back() {
         // Off at brightness 0 on a PH18-73. The frame pinned for the strip chip
         // is the one whose write the camera attributed to the front zone (§21),
@@ -1366,8 +1421,8 @@ mod tests {
             assert_eq!(frames[2][1], 0x14);
             assert!(frames.iter().all(|frame| frame[0] == 0x00), "report ID leads");
         }
-        assert_eq!(groups[0].0, DeviceKind::Ring);
-        assert_eq!(groups[1].0, DeviceKind::Logo);
+        assert_eq!(groups[0].0, darfon::StripChip::Strip);
+        assert_eq!(groups[1].0, darfon::StripChip::Logo);
         assert_eq!(
             groups[0].1[3],
             [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB],

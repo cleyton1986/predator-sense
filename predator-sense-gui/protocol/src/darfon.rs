@@ -43,6 +43,17 @@ pub const LOGO_PRODUCTS: &[u16] = &[0xBA51, 0xA00A, 0xA01A, 0xA54A];
 /// official app calls `AcerUSBInfiniteRing Device`.
 pub const RING_PRODUCTS: &[u16] = &[0xA20A, 0xA21A, 0xA55A];
 
+/// The logo-chip products measured to answer the strip grammar at all.
+///
+/// Only `A01A` has been probed: its whole-bar selector lights the rear bar, and
+/// the same chip carries the lid logo (findings §23). The other logo ids are
+/// known only as logo devices, and writing bar frames at a logo-only chip is not
+/// a no-op there - `14 01 …` on that class of device is a **per-lamp colour
+/// frame**, so an unmeasured product could repaint its logo rather than stay
+/// dark. A bar address therefore names a chip *and* a product set this was seen
+/// on, never "whatever the logo lookup finds".
+pub const BAR_CAPABLE_LOGO_PRODUCTS: &[u16] = &[0xA01A];
+
 /// Usage page of the vendor collection that takes the frames. Each device
 /// exposes several HID interfaces, and only this one accepts a feature
 /// report: on the PH18-73 the logo's interface 0 and the strip's interface 0
@@ -298,11 +309,13 @@ pub enum StripChip {
 }
 
 impl StripChip {
-    /// The products this chip is looked up by.
+    /// The products a **bar** address is honoured on - narrower than the class
+    /// a device belongs to, because the bar grammar has only been measured on
+    /// one logo product ([`BAR_CAPABLE_LOGO_PRODUCTS`]).
     pub fn products(self) -> &'static [u16] {
         match self {
             Self::Strip => RING_PRODUCTS,
-            Self::Logo => LOGO_PRODUCTS,
+            Self::Logo => BAR_CAPABLE_LOGO_PRODUCTS,
         }
     }
 }
@@ -771,6 +784,26 @@ mod tests {
         let rear_zones: Vec<u8> = rear[0].frames.iter().map(zone_of).collect();
         assert!(rear_zones.iter().all(|z| *z == WHOLE_BAR), "{rear_zones:?}");
         assert!(!rear_zones.contains(&0x01), "the front strip stays put");
+    }
+
+    #[test]
+    fn the_bar_grammar_is_claimed_only_for_the_products_measured() {
+        // A bar address is a chip *and* a product. `DeviceKind::Logo` matches
+        // every Darfon logo product; the bar grammar has only ever been seen on
+        // `A01A`, and on the others a bar frame is at best ignored and at worst
+        // the logo's own per-lamp colour report. Unmeasured products stay out.
+        assert_eq!(StripChip::Logo.products(), BAR_CAPABLE_LOGO_PRODUCTS);
+        assert_eq!(BAR_CAPABLE_LOGO_PRODUCTS, &[0xA01A]);
+        for product in BAR_CAPABLE_LOGO_PRODUCTS {
+            assert!(LOGO_PRODUCTS.contains(product), "{product:#06x} is not a logo product");
+        }
+        for unmeasured in [0xBA51, 0xA00A, 0xA54A] {
+            assert!(
+                !StripChip::Logo.products().contains(&unmeasured),
+                "{unmeasured:#06x} was never probed for a bar"
+            );
+        }
+        assert_eq!(StripChip::Strip.products(), RING_PRODUCTS);
     }
 
     #[test]

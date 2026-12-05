@@ -1395,3 +1395,45 @@ per group and tolerates a chassis that has only one of the two chips;
 `installer`'s `find_darfon_ring` became `find_darfon_chip(chip)`. The dead
 addresses (`a21a` `0x00`/`0x02`) are out of the written set, pinned by a cell
 that fails if they come back.
+
+## 24. Two things the split itself needed fixed (2026-12-05 14:0x-14:2x)
+
+**1. `DeviceKind::Logo` is not a bar address.** The first version of the chip
+split sent the rear bar's group to "the logo device" — and this repo's logo lookup
+matches every Darfon logo product (`BA51`, `A00A`, `A01A`, `A54A`). On a chassis
+whose logo is, say, `BA51` next to a strip chip, the default `All` would have
+written `08 05 5d …` and `14 5d …` into a **logo-only** device, where `14 01 …` is
+the per-lamp colour report; §23 showed exactly that collision producing a false
+"zone 01" hit. That is a regression for models this lane has not touched, against
+the standing instruction to keep other models intact.
+
+Fixed by making the bar address name a *product set*: `darfon::BAR_CAPABLE_LOGO_PRODUCTS
+= [0xA01A]` — the one probed — used both by `magic_rgb::strip_chip_node` (so
+`set_strip` skips a logo chip that carries no bar) and by the installer's
+`find_darfon_chip`. Two cells pin it, one of them against a planted sysfs tree
+holding `BA51` + `A21A` (the logo node must be refused) and the same tree with
+`A01A` (it must be addressed). Two mutation arms — widening the capable set back
+to `LOGO_PRODUCTS`, and dropping the product check from the lookup — both killed.
+Also removed: `LightBarMode::strip_light`, dead once the choice moved into state.
+
+**2. The animation question, measured where it can be seen.** `rear-hue.py`
+derives a mask from the rear bar's own blue response **inside the region §23
+attributed it to** (7,434 px; the mask now has a maximum as well as a minimum —
+an unbounded diff returned 173,825 px of whole-frame drift, which is the gate hole
+§23 already records), then runs every mode with a **white** base, where a hue
+cycle has nowhere to hide:
+
+| mode | lum sd | channel travel R/G/B | max inter-channel gap |
+|---|---|---|---|
+| static `0x00` | 11.39 | 36.4 / 19.3 / 49.2 | 95.2 |
+| rainbow `0x03` | 11.51 | 36.1 / 20.1 / 49.6 | 94.8 |
+| snake `0x08` | 11.28 | 35.8 / 18.4 / 49.9 | 96.1 |
+| breathing `0x01` | 11.85 | 36.4 / 20.5 / 51.1 | 94.7 |
+| wave `0x04` | 11.26 | 35.0 / 19.5 / 49.6 | 95.4 |
+
+Every mode sits within a few percent of the static arm on all three statistics.
+Taken with the front-strip run (a strong +40.0 signal, same design) the position
+is: **on this chassis no mode byte is seen animating either bar** — they light,
+in the colour and brightness asked for, and hold. If the official app moves these
+lights, the mechanism is the host-driven dynamic-lighting stream (§13, §20) rather
+than the mode byte, and that is a layer this branch does not implement.
