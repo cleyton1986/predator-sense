@@ -1451,6 +1451,13 @@ pair (`blank_and_unblank_address_the_same_bars_when_a_look_targets_one`), and it
 first version failed for the right reason: with a *drawing* renderer the relight
 goes through the renderer and the writer never runs, which is the split the
 neighbouring cells already document.
+**The report, run on the machine (2026-12-05 15:3x).** `predator-sense
+--diagnose-lighting` on the PH18-73 now prints `USB front strip and hand rest:
+/dev/hidraw5`, `USB rear bar: /dev/hidraw9`, `USB cover logo: /dev/hidraw9` and
+the line saying the rear bar and the logo share that node. So the product gate
+resolves on hardware, not just in the planted fixture: the front bar and the rear
+bar are two nodes, and the rear bar's node is the logo's.
+
 
 **Diagnostics said the wrong thing to a maintainer.** `--report` printed
 `USB strip (rear)` for the `a2xx` node — §23 showed that node is the **front**

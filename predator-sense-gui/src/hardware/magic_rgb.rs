@@ -1423,12 +1423,33 @@ mod tests {
         assert_eq!(groups.len(), 2, "the two bars are two nodes on this chassis");
         let total: usize = groups.iter().map(|(_, frames)| frames.len()).sum();
         assert_eq!(total, darfon::frames_for(darfon::StripLight::All));
-        for (kind, frames) in &groups {
+        for (chip, frames) in &groups {
             assert_eq!(frames.len(), 4, "one address per chip on this board");
             assert_eq!(frames[0][1], 0x08, "zone brightness goes first");
             assert_eq!(frames[1][1], 0x14, "then the colour, in both slots");
             assert_eq!(frames[2][1], 0x14);
             assert!(frames.iter().all(|frame| frame[0] == 0x00), "report ID leads");
+            // A group must address its own chip's zone and no other: the wire
+            // frame carries a leading report ID, so the address byte sits one
+            // later than in `darfon`'s content, at byte 2 for a colour frame
+            // (`14 <zone> <slot> …`) and byte 3 for the others.
+            let zone = darfon::StripLight::All
+                .addresses()
+                .iter()
+                .find(|(c, _)| c == chip)
+                .map(|(_, z)| *z)
+                .expect("the group's chip is one of All's addresses");
+            let zone_of = |frame: &[u8; REPORT_LEN]| {
+                if frame[1] == 0x14 {
+                    frame[2]
+                } else {
+                    frame[3]
+                }
+            };
+            assert!(
+                frames.iter().all(|frame| zone_of(frame) == zone),
+                "the {chip:?} group addresses zone {zone:#04x} in every frame: {frames:?}"
+            );
         }
         assert_eq!(groups[0].0, darfon::StripChip::Strip);
         assert_eq!(groups[1].0, darfon::StripChip::Logo);
