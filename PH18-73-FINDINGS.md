@@ -1751,11 +1751,41 @@ Remaining candidates: this model's declared `magkey` function (the official capa
 file lists `keyboard` **and** `magkey` separately, which would explain a group that
 ignores keyboard colour writes outright); the `08 05 …` strip-style family on the
 keyboard's other interfaces; or a colour slot that only lands once an effect is armed.
-The next instrument is the app's own traffic: `hidlog.c` is an `LD_PRELOAD` shim that
-records every `HIDIOCSFEATURE` and every `write()` to a hidraw node **with the node path**,
-proven against a known write (`ioctl nr=0x06 len=9 fd=4 node=/dev/hidraw3 data=00 14 00 00
-ff 00 00 00 ec`), so "static red" and "Breathing" from the UI can be diffed as bytes
-instead of reconstructed from captures.
+
+**Ground truth instead of candidates — the app's own wire (2026-12-05 19:3x).**
+`hidlog.c` (an `LD_PRELOAD` shim logging every `HIDIOCSFEATURE`/`write()` with its node
+path, self-tested against a known write) was attached to the installed build on a
+headless `Xvfb :96`, and the page was driven by `xdotool` with every click verified by
+the selected card's red border. The two states are **five identical frames apart by one
+byte**:
+
+```
+Static      b1 …            08 02 00 …        08 02 01 0A 1f   08 02 41 06 1f 00 00   14 00 00 R G B 00
+Breathing   b1 …            08 02 00 …        08 02 01 0A 1f   08 02 42 06 1f 00 00   14 00 00 R G B 00
+colour      (the same five frames; only R G B of the last one changes: blue 14 8b f9, green 6f cf 52)
+```
+
+all on `/dev/hidraw3` (the `0xFF02` interface) at `0x1f` — the page's 31 % brightness.
+So the animation that **does** reach WASD and the static that **does not** differ only in
+byte 3 of the effect report: `0x41` against `0x42`. In the vendor's own family
+`08 02 <zone> <sub> <pct> <mode> 01` that byte is a **zone**. This keyboard is reading the
+app's `MAG_*` effect codes as zone numbers: `Static` arms zone `0x41`, where nothing is,
+and `Breathing` arms zone `0x42`, where the WASD block answers. That is a naming error in
+the app's table, not a missing transport - and it is the first explanation in this hunt
+that predicts what the owner sees.
+
+**Consequence for §19.** That section's "no `MAG_*` effect animates this keyboard"
+stands as a measurement (the frames were sent and nothing moved), but its reading of
+those bytes as *effects* is now in doubt: if byte 3 is a zone, the sweep armed zones
+`0x40-0x4E` one at a time and found light where zones exist and none where they do not.
+Any future effect work on this chassis has to decide that question per code, not reuse
+the effect table.
+
+**Four arms, on the machine, with the owner's eye as the sensor** (`wasd-arms.sh`, 9 s
+each, cleared between): A static control; B static + the `0x42` arm frame the animation
+path sends; C B + zone-42 brightness and `14 42 00` colour; D static + the vendor
+zone-effect family at zone `42` with mode `0` (steady). Results go below as soon as the
+pass is judged; the code change follows whichever arm lights those four keys.
 
 **Instrument caveat, applied to this section.** The scene changed between the 29,128 px
 measurement (18:1x) and a variance run at 18:4x: the same write then reported 669 lit px
