@@ -64,17 +64,6 @@ pub const WIRE_LEN: usize = FEATURE_LEN + 1;
 /// zones, and the device stores one slot per zone.
 pub const ZONE_SLOT: u8 = 0x05;
 
-/// The ring's zones on the PH18-73: the slots known to affect the visible
-/// light. Writing every candidate slot shows the controller accepting nine
-/// of them - `0x00`-`0x07` plus `0x4F`, each in its own place, measured
-/// 2026-12-04 - but acceptance and storage are not appearance: which of those
-/// slots are further segments of this ring, another light on the same chip, or
-/// nothing physical at all has not been read off the machine. Until someone
-/// does, only the three known to light are written - leaving a segment dark is
-/// a visible bug, but writing a slot that belongs to a different device is
-/// worse.
-pub const ZONES: [u8; 3] = [0x00, 0x01, 0x02];
-
 /// Byte 7 of every frame: the complement of the sum of bytes 0..6, the same
 /// rule the Sunrex keyboards of this generation use.
 ///
@@ -156,7 +145,12 @@ pub const COLOUR_SLOT: u8 = 0x05;
 ///
 /// - [`EffectProvenance::Watched`] - the byte written to a PH18-73 and read
 ///   back from the device, and seen to change the light. `Static` (`0x00`) and
-///   `Off` (`0x40`, the Electron bundle's `MAG_OFF`).
+///   `Off` (`0x40`, the Electron bundle's `MAG_OFF`) - and only those two.
+///   `Snake` used to be listed here on the strength of one 0.4 s sample window;
+///   under the arm-against-arm design (90-frame windows, static as the control,
+///   on a strip whose write raised its band by 41 luminance units and lit
+///   10,000+ px) no mode byte moved beyond the static arm, so no *animation*
+///   byte has been watched. Findings §23 retracts §22's claim.
 /// - [`EffectProvenance::AppModeTable`] - a number from the official app's own
 ///   mode table, as used in its captured frames on this chassis
 ///   (`AcerUSBInfiniteRingClassInstance`) is kept in [`RING_EFFECTS`] for what
@@ -252,7 +246,7 @@ impl StripEffect {
 
     pub fn provenance(self) -> EffectProvenance {
         match self {
-            Self::Static | Self::Off | Self::Snake => EffectProvenance::Watched,
+            Self::Static | Self::Off => EffectProvenance::Watched,
             _ => EffectProvenance::AppModeTable,
         }
     }
@@ -282,32 +276,72 @@ impl StripEffect {
 
 /// Which light on the strip chip a write is addressed to.
 ///
-/// Measured on a PH18-73 by painting one zone one colour and watching the
-/// chassis (findings §21): zone `0x01` lights the **front strip and the hand
-/// rest together** — red, green and blue all follow the write, and the off frame
-/// darkens it. Zones `0x00` and `0x02` are the remaining addresses on the chip;
-/// the rear ring is one of them, which is not settled yet because the ring has
-/// never been inside the camera's view. `0x5D` is the whole-bar selector the
-/// vendor's own frames use.
+/// Which Darfon chip an address lives on.
+///
+/// This is not a detail: a feature report goes to one node, so a light is a
+/// *chip and a zone* together. Measured on a PH18-73 (findings §23) by writing
+/// one address one colour and watching the chassis: the front strip and hand
+/// rest answer on `0d62:a21a` (7,124 px of the frame responding to a red write
+/// there, against the room's own 129 px of drift), while the bar along the rear
+/// edge answers on `0d62:a01a` — the product the app's own table classes as a
+/// **logo** (`LOGO_PRODUCTS`), which is the same chip the lid logo lives on.
+/// Writing zone addresses to the wrong chip produces nothing: the strip chip's
+/// `0x00` and `0x02` measured at floor level (98-387 px, no cluster) at full
+/// brightness in two slots each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripChip {
+    /// The strip device: `0d62:a21a` and its class siblings.
+    Strip,
+    /// The logo device: `0d62:a01a` and its class siblings, which on this
+    /// chassis also carries the rear bar.
+    Logo,
+}
+
+impl StripChip {
+    /// The products this chip is looked up by.
+    pub fn products(self) -> &'static [u16] {
+        match self {
+            Self::Strip => RING_PRODUCTS,
+            Self::Logo => LOGO_PRODUCTS,
+        }
+    }
+}
+
+/// Measured on a PH18-73 by painting one address one colour and watching the
+/// chassis (findings §21, §23). On the strip chip, zone `0x01` is the **front
+/// strip and the hand rest together** — red, green and blue all follow the
+/// write, and the off frame darkens it. On the logo chip, only the whole-bar
+/// selector `0x5D` drives the rear bar: the zone numbers `0x00`, `0x01`, `0x02`
+/// produced no measurable response there, and `14 01 …` on that chip is the
+/// *logo's* per-lamp colour frame (report `0x14`, lamp in byte 3), so a write
+/// aimed at "zone 01" repaints a logo lamp instead — which is exactly what a
+/// probe on 2026-12-05 observed at the logo's position in the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StripLight {
-    Ring,
     FrontStrip,
-    WholeBar,
-    /// Every zone the app has always written: the two physical lights together.
+    RearBar,
+    /// Every light this chassis answers: the two physical bars together.
     All,
 }
 
 impl StripLight {
-    pub fn zones(self) -> &'static [u8] {
+    /// The `(chip, zone)` addresses this light is written on.
+    pub fn addresses(self) -> &'static [(StripChip, u8)] {
         match self {
-            Self::Ring => &[0x00, 0x02],
-            Self::FrontStrip => &[0x01],
-            Self::WholeBar => &[0x5D],
-            Self::All => &[0x00, 0x01, 0x02],
+            Self::FrontStrip => &[(StripChip::Strip, 0x01)],
+            Self::RearBar => &[(StripChip::Logo, WHOLE_BAR)],
+            Self::All => &[
+                (StripChip::Strip, 0x01),
+                (StripChip::Logo, WHOLE_BAR),
+            ],
         }
     }
 }
+
+/// The selector the vendor's own captured frames use for "every segment of this
+/// chip's bar" (`08 05 5d 05 64 08 01`). Both Darfon chips have one; on the
+/// strip chip it lights the same front region as zone `0x01`.
+pub const WHOLE_BAR: u8 = 0x5D;
 
 
 
@@ -324,7 +358,9 @@ pub struct EffectRecord {
     pub flags: u8,
 }
 
-/// The `AcerUSBInfiniteRing` class's table - the rear strip of a PH18-73.
+/// The `AcerUSBInfiniteRing` class's table - the driver's name for the class
+/// bound to the `a2xx` products, which on a PH18-73 is the chip carrying the
+/// front strip and hand rest (§21), not the rear bar (§23).
 /// Read out of the class registration in `DarfonUSBController.dll` 5.1.532
 /// (records built at `0x18000c029`-`0x18000e200`, name string, then id and
 /// flags; see `PH18-73-FINDINGS.md` §11). `OPMODE`, `LightShow`, `Direct` and
@@ -476,9 +512,9 @@ pub fn logo_command(mode: u8, brightness: u8, color: (u8, u8, u8)) -> Vec<[u8; F
     frames
 }
 
-/// Reports in one [`strip_command`]: four per zone the light covers.
+/// Reports in one [`strip_command`]: four per address the light covers.
 pub fn frames_for(light: StripLight) -> usize {
-    light.zones().len() * 4
+    light.addresses().len() * 4
 }
 
 /// Every strip setting is written in the one shape that was watched on this
@@ -493,33 +529,53 @@ pub fn frames_for(light: StripLight) -> usize {
 /// `14 5d 00 00 ae c7 02`), so there is no second grammar to pair them with —
 /// one frame shape, one mode byte, and the light is chosen by zone.
 fn strip_frames_for(
-    light: StripLight,
+    zone: u8,
     effect: StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> Vec<[u8; FEATURE_LEN]> {
     let (red, green, blue) = color;
-    let mut frames = Vec::with_capacity(frames_for(light));
-    for zone in light.zones() {
-        frames.push(zone_brightness_frame(*zone, brightness, effect));
-        frames.push(colour_frame(*zone, 0x00, red, green, blue));
-        frames.push(colour_frame(*zone, COLOUR_SLOT, red, green, blue));
-        frames.push(effect_frame(*zone, brightness, effect));
-    }
+    let mut frames = Vec::with_capacity(4);
+    frames.push(zone_brightness_frame(zone, brightness, effect));
+    frames.push(colour_frame(zone, 0x00, red, green, blue));
+    frames.push(colour_frame(zone, COLOUR_SLOT, red, green, blue));
+    frames.push(effect_frame(zone, brightness, effect));
     frames
 }
 
-/// Everything one strip setting needs, in the order it goes out.
+/// One chip's share of one strip setting: the reports to put on the node that
+/// [`StripChip::products`] names, in the order they go out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripWrite {
+    pub chip: StripChip,
+    pub frames: Vec<[u8; FEATURE_LEN]>,
+}
+
+/// Everything one strip setting needs, grouped by the chip each group goes to.
+///
+/// Grouping is not decoration: on a PH18-73 the two bars live on two different
+/// HID nodes ([`StripChip`]), so a caller that opened one node and wrote every
+/// report there would light one bar and silently do nothing to the other —
+/// which is what this function used to be, and what the frame counts below
+/// would not have caught.
 ///
 /// Shared by the GUI (the Lighting page) and the hotkey service (the replay at
-/// login and on resume) so both put the same bytes on the same node.
+/// login and on resume) so both put the same bytes on the same nodes.
 pub fn strip_command(
     light: StripLight,
     effect: StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
-) -> Vec<[u8; FEATURE_LEN]> {
-    strip_frames_for(light, effect, brightness, color)
+) -> Vec<StripWrite> {
+    let mut writes: Vec<StripWrite> = Vec::new();
+    for (chip, zone) in light.addresses() {
+        let frames = strip_frames_for(*zone, effect, brightness, color);
+        match writes.iter_mut().find(|write| write.chip == *chip) {
+            Some(write) => write.frames.extend(frames),
+            None => writes.push(StripWrite { chip: *chip, frames }),
+        }
+    }
+    writes
 }
 
 /// The strip's effect by the name the app's config record carries for it.
@@ -644,9 +700,11 @@ mod tests {
         assert_eq!(StripEffect::MotionPoint.wire_id(), 0x0c);
         assert_eq!(StripEffect::ZoomIn.wire_id(), 0x0d);
         assert_eq!(StripEffect::Off.wire_id(), 0x40);
-        // Three of them are watched on hardware: two by the earlier click pass
-        // (held colour, dark) and Snake by the cycling light of 2026-12-05.
-        assert_eq!(StripEffect::Snake.provenance(), EffectProvenance::Watched);
+        // Two are watched on hardware (held colour, dark). Every other number
+        // lights the bar - measured on both chips - but has never been *seen
+        // moving* against a static control, which is what §23 corrected after
+        // an earlier revision called `Snake` watched off a 0.4 s window.
+        assert_eq!(StripEffect::Snake.provenance(), EffectProvenance::AppModeTable);
         assert_eq!(StripEffect::Wave.provenance(), EffectProvenance::AppModeTable);
     }
 
@@ -673,34 +731,73 @@ mod tests {
         );
     }
 
+    /// The address a frame names, read by opcode: a colour frame carries its
+    /// zone at byte 1 (`14 <zone> <slot> …`), while the brightness and effect
+    /// frames carry it at byte 2.
+    fn zone_of(frame: &[u8; FEATURE_LEN]) -> u8 {
+        if frame[0] == 0x14 {
+            frame[1]
+        } else {
+            frame[2]
+        }
+    }
+
     #[test]
     fn a_strip_command_covers_exactly_the_light_it_addresses() {
         let all = strip_command(StripLight::All, StripEffect::Off, 0, (0, 0, 0));
-        assert_eq!(all.len(), frames_for(StripLight::All), "four reports per zone");
-        assert_eq!(all.len(), 12);
+        let total: usize = all.iter().map(|write| write.frames.len()).sum();
+        assert_eq!(total, frames_for(StripLight::All), "four reports per address");
+        assert_eq!(all.len(), 2, "one group per chip, and the two bars sit on two chips");
+        assert_eq!(all[0].chip, StripChip::Strip);
+        assert_eq!(all[1].chip, StripChip::Logo);
         assert_eq!(
-            all.last().unwrap(),
-            &effect_frame(0x02, 0, StripEffect::Off),
+            all[1].frames.last().unwrap(),
+            &effect_frame(WHOLE_BAR, 0, StripEffect::Off),
             "the sequence still ends with the frame the device echoed"
         );
 
-        // The front strip is one zone, so four reports - and none of them may
-        // touch the ring's zones, which is the whole point of the split.
-        // A colour frame puts its zone at byte 1 (`14 <zone> <slot> …`) while
-        // the brightness and effect frames put it at byte 2, so the zone has to
-        // be read by opcode.
-        let zone_of = |f: &[u8; FEATURE_LEN]| if f[0] == 0x14 { f[1] } else { f[2] };
-
+        // The front strip is one zone on one chip, so four reports - and none
+        // of them may touch the other bar's address, which is the point of the
+        // split.
         let front = strip_command(StripLight::FrontStrip, StripEffect::Snake, 80, (0, 0x80, 0));
-        assert_eq!(front.len(), 4);
-        let zones_touched: Vec<u8> = front.iter().map(zone_of).collect();
+        assert_eq!(front.len(), 1);
+        assert_eq!(front[0].chip, StripChip::Strip);
+        let zones_touched: Vec<u8> = front[0].frames.iter().map(zone_of).collect();
         assert!(zones_touched.iter().all(|z| *z == 0x01), "{zones_touched:?}");
 
-        let ring = strip_command(StripLight::Ring, StripEffect::Snake, 80, (0, 0x80, 0));
-        assert_eq!(ring.len(), 8);
-        let ring_zones: Vec<u8> = ring.iter().map(zone_of).collect();
-        assert!(ring_zones.iter().all(|z| *z == 0x00 || *z == 0x02), "{ring_zones:?}");
-        assert!(!ring_zones.contains(&0x01), "the front strip stays put");
+        let rear = strip_command(StripLight::RearBar, StripEffect::Snake, 80, (0, 0x80, 0));
+        assert_eq!(rear.len(), 1);
+        assert_eq!(rear[0].chip, StripChip::Logo);
+        let rear_zones: Vec<u8> = rear[0].frames.iter().map(zone_of).collect();
+        assert!(rear_zones.iter().all(|z| *z == WHOLE_BAR), "{rear_zones:?}");
+        assert!(!rear_zones.contains(&0x01), "the front strip stays put");
+    }
+
+    #[test]
+    fn each_bar_is_written_on_the_chip_that_answers_it() {
+        // Findings §23: one address painted one colour, read off the chassis
+        // through a webcam with a nothing-written control (129 px of drift).
+        // The strip chip's zone `0x01` moved 7,124 px; its zones `0x00` and
+        // `0x02` sat at the floor (98-387 px, no cluster) at full brightness in
+        // two slots each. The rear bar answered only on the logo chip, at the
+        // whole-bar selector: 5,169 px at blue, 5,120 of them in the rear
+        // region. Its zone numbers there answered nothing, and `14 01 …` on
+        // that chip is the logo's per-lamp colour frame - a probe aimed at
+        // "zone 01" repainted a logo lamp at (x734,y253) instead.
+        assert_eq!(StripLight::FrontStrip.addresses(), &[(StripChip::Strip, 0x01)]);
+        assert_eq!(StripLight::RearBar.addresses(), &[(StripChip::Logo, WHOLE_BAR)]);
+        let addresses = StripLight::All.addresses();
+        assert!(
+            !addresses
+                .iter()
+                .any(|(chip, zone)| *zone == 0x00 || (*chip == StripChip::Strip && *zone == 0x02)),
+            "the addresses measured dead must not come back: {addresses:?}"
+        );
+        let chips: Vec<StripChip> = addresses.iter().map(|(chip, _)| *chip).collect();
+        assert!(
+            chips.contains(&StripChip::Strip) && chips.contains(&StripChip::Logo),
+            "All has to reach both bars: {chips:?}"
+        );
     }
 
     #[test]

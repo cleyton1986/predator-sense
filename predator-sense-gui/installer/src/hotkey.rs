@@ -2222,13 +2222,13 @@ fn reapply_sunrex_keyboard(config_path: &Path, logger: &mut Logger) {
     ));
 }
 
-/// The vendor-collection hidraw node (usage page `0xFF01`) of the Darfon rear
-/// strip. Like the Sunrex keyboard, these devices expose several interfaces
+/// The vendor-collection hidraw node (usage page `0xFF01`) of one Darfon strip
+/// chip. Like the Sunrex keyboard, these devices expose several interfaces
 /// and only the vendor collection takes a feature report: measured on a
 /// PH18-73 on 2026-12-04, the strip's interface 0 answers `HIDIOCSFEATURE`
 /// with the report length while its interface 1 - the one sysfs lists first -
-/// answers `EINVAL` for the same bytes. `None` on a chassis with no strip.
-fn find_darfon_ring() -> Option<PathBuf> {
+/// answers `EINVAL` for the same bytes. `None` on a chassis without that chip.
+fn find_darfon_chip(chip: darfon::StripChip) -> Option<PathBuf> {
     let mut nodes: Vec<_> = fs::read_dir("/sys/class/hidraw")
         .ok()?
         .flatten()
@@ -2238,7 +2238,7 @@ fn find_darfon_ring() -> Option<PathBuf> {
                 .ok()
                 .and_then(|uevent| sunrex::parse_hid_id(&uevent))
                 .is_some_and(|(vendor, product)| {
-                    vendor == darfon::VENDOR && darfon::RING_PRODUCTS.contains(&product)
+                    vendor == darfon::VENDOR && chip.products().contains(&product)
                 });
             is_strip
                 && fs::read(device.join("report_descriptor"))
@@ -2254,31 +2254,55 @@ fn find_darfon_ring() -> Option<PathBuf> {
 
 /// One strip setting on the wire: the reports of [`darfon::strip_command`],
 /// each behind the report ID the kernel wants, spaced as the keyboard's
-/// sequences are. Cost per replay: twelve 9-byte feature reports and eleven
-/// 15 ms gaps for a watched effect, four and three for one taken from the
-/// class's table - so 0.05-0.17 s.
+/// sequences are, and each group sent to the node of the chip it belongs to.
+/// Cost per replay on a PH18-73, which has both chips: eight 9-byte feature
+/// reports and seven 15 ms gaps for one [`darfon::StripLight::All`] setting, so
+/// about 0.11 s; a chassis with a single chip pays half of that.
+///
+/// The nodes are named on success so the log says which bars came back, and a
+/// chip with no node is skipped rather than fatal: the replay has to work on a
+/// chassis that carries only one of the two.
 fn send_strip_frames(
-    node: &Path,
     effect: darfon::StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
-) -> AppResult {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(node)
-        .map_err(|error| format!("não foi possível abrir {}: {error}", node.display()))?;
-    let frames = darfon::strip_command(darfon::StripLight::All, effect, brightness, color);
-    for (index, content) in frames.iter().enumerate() {
-        let mut report = vec![0u8; darfon::WIRE_LEN];
-        report[1..].copy_from_slice(content);
-        set_feature(&file, &mut report)
-            .map_err(|error| format!("escrita em {} falhou: {error}", node.display()))?;
-        if index + 1 < frames.len() {
-            std::thread::sleep(sunrex::REPORT_GAP);
+) -> AppResult<Vec<PathBuf>> {
+    let writes = darfon::strip_command(darfon::StripLight::All, effect, brightness, color);
+    let mut written = Vec::new();
+    let mut last_error = None;
+    for write in writes {
+        let Some(node) = find_darfon_chip(write.chip) else {
+            last_error = Some(format!("nenhum chip Darfon {:?} neste computador", write.chip));
+            continue;
+        };
+        let file = match OpenOptions::new().read(true).write(true).open(&node) {
+            Ok(file) => file,
+            Err(error) => {
+                last_error = Some(format!("não foi possível abrir {}: {error}", node.display()));
+                continue;
+            }
+        };
+        let mut failed = false;
+        for (index, content) in write.frames.iter().enumerate() {
+            let mut report = vec![0u8; darfon::WIRE_LEN];
+            report[1..].copy_from_slice(content);
+            if let Err(error) = set_feature(&file, &mut report) {
+                last_error = Some(format!("escrita em {} falhou: {error}", node.display()));
+                failed = true;
+                break;
+            }
+            if index + 1 < write.frames.len() {
+                std::thread::sleep(sunrex::REPORT_GAP);
+            }
+        }
+        if !failed {
+            written.push(node);
         }
     }
-    Ok(())
+    if written.is_empty() {
+        return Err(last_error.unwrap_or_else(|| "nenhum nó de faixa encontrado".into()));
+    }
+    Ok(written)
 }
 
 /// Puts the saved look back on the USB strip at login and on resume, from the
@@ -2299,22 +2323,28 @@ fn reapply_darfon_strip(config_path: &Path, logger: &mut Logger) {
         ));
         return;
     };
-    let Some(node) = find_darfon_ring() else {
-        logger.debug("Faixa USB (Darfon série a2xx) não encontrada; nada a restaurar");
+    let strip_chip = darfon::StripChip::Strip;
+    let logo_chip = darfon::StripChip::Logo;
+    if find_darfon_chip(strip_chip).is_none() && find_darfon_chip(logo_chip).is_none() {
+        logger.debug("Faixa USB (Darfon série a2xx/a0xx) não encontrada; nada a restaurar");
         return;
-    };
+    }
     let color = (saved.red, saved.green, saved.blue);
     let mut last_error = None;
     for delay in timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS {
         if delay != 0 {
             std::thread::sleep(Duration::from_secs(delay));
         }
-        match send_strip_frames(&node, effect, saved.brightness, color) {
-            Ok(()) => {
+        match send_strip_frames(effect, saved.brightness, color) {
+            Ok(nodes) => {
                 logger.info(format!(
                     "Faixa restaurada ({}) via {}",
                     effect.vendor_name(),
-                    node.display()
+                    nodes
+                        .iter()
+                        .map(|node| node.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
                 return;
             }

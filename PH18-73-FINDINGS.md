@@ -973,7 +973,7 @@ owner.
 The device gives three kinds of answer, and only one of them is a light:
 the ring stores and echoes what was written (acceptance), the logo and keyboard
 answer a fixed status report (nothing), and the only place "did it glow, in what
-colour, does it animate" is observable is optically. So the lid of the acer box
+colour, does it animate" is observable is optically. So the lid of the notebook
 was put in front of mid's built-in webcam (`/dev/video0`, 1280x720)
 and frames were read as numbers.
 
@@ -1120,7 +1120,7 @@ remaining route to the front bar.
 
 ## 20. The official app's own traffic, mined from the Windows captures (2026-12-05 08:1x)
 
-`~/claude-scratch/20261128-acer-box/acer-light-src/pcap/` on the acer box holds
+the pcap directory of the vendor install on the test machine holds
 pcapng captures of the **official Windows PredatorSense** driving this class of
 machine, including one named `predator-rgb-milkyway.pcapng`. No `tshark` on any
 box and the USBPcap pseudo-header form in these files is not the tagged one, so
@@ -1277,3 +1277,105 @@ re-run in front of a view that covers the rear edge.
 
 Ten mutation arms cover this layer (the corrected mode table, the zone split, the
 logo bytes, plus the earlier colour-slot/brightness/Off/scoping arms) — all killed.
+
+**Two claims in this section did not survive: the `Ring = [0x00, 0x02]` zone
+assignment and the "watched cycling" entries for the strip's `0x08` and the
+logo's `0x03`/`0x04`.** §23 supersedes them and says what replaced each.
+
+## 23. The back strip is on the other chip — and the rig says so (2026-12-05 12:3x-13:0x, webcam lock-in on the notebook)
+
+§22 left this open and guessed where to look ("a sight problem, not a byte
+problem"). It was a byte problem: the back strip is not on the strip chip at all.
+
+**Method note first.** The owner shook the table mid-sweep, so the run in flight
+was discarded and re-gated. Two things came out of that:
+
+- The pre-shake "zone `0x01` = 5,770 px" failed to reproduce (73 px) — **because
+  my re-run's arm sent three frames where the baseline sent four** (it dropped
+  `08 00 <z> 05 <pct> <mode> 01`). An arm that is not byte-identical to the
+  baseline that established a signal is not the same arm. With the four-frame
+  shape restored, zone `0x01` on `0d62:a21a` measured **7,124 px** against a
+  nothing-written control of **129 px**.
+- sshd on the notebook's own machine began refusing the key exchange outright
+  (`kex_exchange_identification: read: Connection reset by peer`) after the sweep
+  opened ~200 separate connections in two minutes. The box pings fine. All probe
+  scripts now multiplex over one `ControlPath` socket with a bounded retry.
+
+**The attribution run** (`rear2.py`, one address painted one colour, on/off
+interleaved, phase means differenced; control floor 129 px, positive 7,124 px):
+
+| write | px above floor | where |
+|---|---|---|
+| `0d62:a21a` zone `0x01` red | 7,124 | front strip + hand rest (x 702-811, y 347-586) |
+| `0d62:a21a` zone `0x5D` blue | 2,680 | same front region |
+| `0d62:a21a` zones `0x00`, `0x02` (slots `00` and `09`) | 68-387 | floor — **no light** |
+| `0d62:a01a` zone `0x5D` blue | **5,169**, of which 5,120 in the rear region | the bar along the hinge/rear (x 377-555, y 257-367) |
+| `0d62:a01a` zone `0x00`, `0x02` | 126, 222 | floor |
+
+So the rear bar answers on `0d62:a01a` — the product upstream's own table
+classifies as a **logo** device (`darfon::LOGO_PRODUCTS`), the same chip the lid
+logo lives on — and the strip chip's `0x00`/`0x02`, which §22 had assigned to the
+ring, do nothing at full brightness in either colour slot.
+
+**Why a "zone 01" write on the logo chip looked like a result.** `14 01 00 …` on
+that chip is not a zone frame: the logo's per-lamp colour frame is
+`14 01 <lamp 1..3> R G B <tail> ck`, so the probe was repainting a **logo lamp** —
+which is exactly where that arm's cluster sat (x 734, y 253 = the logo's position
+in the frame, blue: mean RGB `(0, 5, 80)`). Painting the logo chip's zone numbers
+in three different colours afterwards produced nothing measurable
+(`z00` red 83.6, `z01` green 82.2, `z02` yellow 82.5 band luminance against a
+dark band of 84.3): **on the logo chip only the whole-bar selector `0x5D` is a
+bar address.**
+
+**Animation: not resolvable with this rig, and one earlier reading retracted.**
+
+- The first pass sampled 12 frames (~0.4 s) per arm and reported the modes as
+  animating (static sd 0.81 vs breathing 2.46, rainbow 2.67, snake 2.39).
+  **Void**: 0.4 s cannot separate a cycle from a fade-in or from drift, and the
+  next design did not reproduce it.
+- The arm-vs-arm pass (`rear5.py`, 90 frames ≈ 3 s per window, two windows per
+  arm, static as the control): static sd 1.67 / colour-range 7.7; breathing 1.40-1.68,
+  rainbow 1.56-1.66, wave 1.45-1.64, snake 1.45-1.67, ripple 1.44-1.68, strobe
+  1.46-1.60, neon 1.41-1.68, lightning 1.50-1.66. **No mode exceeds the static
+  arm.** Every mode does light (+5 to +7.7 band luminance over the dark 84.3).
+- A chasing segment would keep the mean flat but move the lit **centroid**
+  (`rear6.py`): static centroid sd 10.3 px with the lit count swinging
+  3,725→7,733 px — the same scatter as every mode, and a >2× swing on an arm
+  known to be steady. So that measurement describes the rig, not the light: a
+  dim, partly occluded band at threshold `dark+14` is not resolvable.
+
+The claim that stands: **the rear bar accepts the mode byte and lights steadily;
+whether it visibly animates is unmeasured, because the visible part of it is
+behind the lid in every camera position tried.** Settling it needs either the
+notebook turned ~180° or an owner's eye.
+
+**The same design re-tested the other two lights, and it cost §22 a claim.**
+
+*Front strip* (`0d62:a21a` zone `0x01`, blue, ROI x 660-880 y 505-650) — this is
+the well-posed case: the write raised band luminance from **191.8 to 233.7** and
+lit **9,797-12,025 px**, so an animation would have somewhere to show. Against
+the static arm (lum sd 2.40, channel travel ≤3.9, centroid sd 4.47):
+`Snake 0x08` sd 2.42/2.46, travel ≤4.0, centroid 5.02/4.47; `Rainbow 0x03` sd
+2.36/2.39, travel ≤3.9, centroid 4.41/4.05; `Breathing 0x01` sd 2.49/2.40, travel
+≤4.1, centroid 4.05/4.00. **No mode beat 1.5× the static arm on any of the three
+statistics, in both windows.** §22's "the front strip **cycled colour** at `0x08`"
+therefore retracts — it came from a 0.4 s window. `StripEffect::Snake` is back to
+`AppModeTable` provenance, with a cell pinning that.
+
+*Logo* (`0d62:a01a` per-lamp frames): two attempts, **both invalid**, and recorded
+as such rather than as evidence either way. The first wrote blue and measured the
+logo ROI at `B 4.5 → 4.8` — the write never showed, so there was no positive
+control and every "no cycling" line below it means nothing. The second tried to
+derive the region from the lit subject (a green write against logo-off) and got
+**16,904 px spanning x 0-1279, y 0-719**: whole-frame drift, not the logo. The
+extent gate checked a minimum and no maximum, so it passed a degenerate region —
+a gate hole worth fixing in any future run.
+
+**Code consequence** (this pass, not a note): `darfon::StripLight` now names
+`(chip, zone)` pairs — `FrontStrip = (Strip, 0x01)`, `RearBar = (Logo, 0x5D)`,
+`All` = both — and `strip_command` returns `StripWrite` groups so a caller cannot
+put the rear bar's bytes on the front's node. `magic_rgb::set_strip` opens a node
+per group and tolerates a chassis that has only one of the two chips;
+`installer`'s `find_darfon_ring` became `find_darfon_chip(chip)`. The dead
+addresses (`a21a` `0x00`/`0x02`) are out of the written set, pinned by a cell
+that fails if they come back.

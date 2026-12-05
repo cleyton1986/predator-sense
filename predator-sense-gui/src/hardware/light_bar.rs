@@ -338,12 +338,15 @@ pub fn transport() -> Option<Transport> {
     None
 }
 
-/// The bar's modes as this transport spells them. The USB strip numbers its
-/// effects per controller class - the rear ring's `SNAKE` is `0x57` where the
-/// lid logo's is `0x03`, and the ring registers no `WAVE`, `NEON` or `RAINBOW`
-/// at all (`darfon::RING_EFFECTS`) - so a mode with no entry in
-/// [`LightBarMode::strip_effect`] is not offered here at all, rather than sent
-/// as a frame the strip stores, echoes back and renders as something else.
+/// The bar's modes as this transport spells them. The numbering is the official
+/// app's own mode table, one byte in the effect frame (`darfon::StripEffect`):
+/// an earlier reading took the ids out of the driver's controller-class records
+/// (`SNAKE` `0x57`, `RIPPLE` `0x58`, `ROWWAVE` `0x5D`), and the app's captured
+/// traffic shows those numbers sitting in the **zone** position instead, so
+/// those three were addresses of segments, not effects (findings §22). Every
+/// mode the page offers therefore reaches the strip chip; a mode with no entry
+/// in [`LightBarMode::strip_effect`] would be sent as a frame the strip stores,
+/// echoes back and renders as something else.
 impl LightBarMode {
     /// The strip's effect for this mode, or `None` where this grammar has no
     /// such effect.
@@ -1035,11 +1038,12 @@ mod tests {
 
     #[test]
     fn the_strip_shows_its_effects_as_named_only() {
-        // Accepted-and-echoed is not the same as watched. Static, Off and
-        // Snake (cycling) have been seen on a PH18-73; the rest of the table
-        // is numbered from the official app but not yet watched, so the page
-        // still must not run the PH16-71's simulation of an animation nobody
-        // has seen here.
+        // Accepted-and-echoed is not the same as watched. Only Static and Off
+        // have been seen doing anything beyond holding the colour written; the
+        // rest of the table is numbered from the official app, and the cycling
+        // one earlier pass credited to Snake did not survive the corrected
+        // window design (findings §23). So the page still must not run the
+        // PH16-71's simulation of an animation nobody has seen here.
         assert!(effects_are_unseen(Some(Transport::UsbStrip)));
         assert!(!effects_are_unseen(None), "no bar, no claim about its effects");
     }
@@ -1052,9 +1056,11 @@ mod tests {
         // Corrected ids, from the official app's mode table and confirmed by a
         // frame the vendor itself sent on this class of machine
         // (`08 05 5d 05 64 08 01` - zone 5d, mode 08): Snake is 0x08, and
-        // `0x57`/`0x58`/`0x5d` are zone numbers, not effects. `0x08` is also
-        // the one watched animating on the front strip (cycling colour across
-        // the sample window), which is why its provenance is `Watched`.
+        // `0x57`/`0x58`/`0x5d` are zone numbers, not effects. Whether any of
+        // them moves the light is a separate question, and §23's answer for
+        // this chassis is "not seen": against a static control no mode byte
+        // changed the luminance scatter, the channel travel or the lit
+        // centroid, so `Snake` is `AppModeTable` provenance like the others.
         assert_eq!(LightBarMode::Snake.strip_effect().wire_id(), 0x08);
         assert_eq!(LightBarMode::Wave.strip_effect().wire_id(), 0x04);
         assert_eq!(LightBarMode::Ripple.strip_effect().wire_id(), 0x05);

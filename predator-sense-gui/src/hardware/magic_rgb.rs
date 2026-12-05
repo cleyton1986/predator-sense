@@ -78,13 +78,18 @@ const DIRECT_KEYBOARD_PRODUCTS: std::ops::RangeInclusive<u16> = sunrex::DIRECT_P
 /// `DarfonUSBController`/`DarfonUSBLogo`. `0xBA51` is the original chip the
 /// issue #26 report's `0d62:ba51` matches; the rest are later revisions.
 ///
-/// The rear strip is NOT in this list, and never was the same light: the
-/// Windows driver opens the two as different device classes (see
+/// The two Darfon bars are NOT one light and NOT one chip: the Windows driver
+/// opens them as different device classes (see
 /// [`predator_sense_protocol::darfon`]'s module docs), so a chassis with both
 /// - the PH18-73 carries `0d62:a01a` and `0d62:a21a` - needs the two product
 /// sets kept apart to put a frame on the light the user chose. Before the
 /// split this list carried the strip's products too, which made the cover
 /// logo's lookup return whichever device the kernel happened to list first.
+///
+/// Which physical light sits on which chip is a measurement, not a name: on a
+/// PH18-73 the `a21a` chip drives the **front strip and hand rest** (§21),
+/// while the bar along the rear edge answers on the `a01a` chip - the same one
+/// the lid logo is on (§23).
 const LOGO_VENDOR: u16 = darfon::VENDOR;
 const LOGO_PRODUCTS: &[u16] = darfon::LOGO_PRODUCTS;
 /// The rear "Infinity Ring" strip: `AcerUSBInfiniteRing Device` in the
@@ -218,10 +223,13 @@ pub enum LogoEffect {
     /// 2026-12-05), which is what "cover logo breathing does not work, instead
     /// stays off" reported. Kept for the models the app has run it on.
     Breathing,
-    /// `0x03` - watched animating: the logo's colour moved through the hue
-    /// range over the sample window regardless of the colour written.
+    /// `0x03` - lights the logo (watched). An earlier pass saw the colour move
+    /// through the hue range on this byte; two re-runs under the corrected
+    /// design (90-frame windows, static as the control) did not reproduce it,
+    /// but neither re-run held a valid positive control, so this is recorded as
+    /// **unconfirmed**, not as refuted - see findings §23.
     Snake,
-    /// `0x04` - watched animating, same signature as Snake.
+    /// `0x04` - same status and same signature as `Snake`.
     Wave,
 }
 
@@ -349,13 +357,18 @@ pub fn is_logo_available() -> bool {
     find_hidraw(DeviceKind::Logo).is_some()
 }
 
-/// Whether this chassis carries the rear strip as a USB device.
+/// Whether this chassis carries a Darfon strip chip at all.
 ///
-/// This is a second light bar, not the one `hardware::light_bar` writes: that
-/// path needs facer's `/dev/acer-gkbbl-0` and a firmware that answers WMI
-/// method 20, and a PH18-73 has neither - its bar hangs off `0d62:a21a`. The
-/// two never overlap on a machine measured here, so a caller can ask both and
-/// take whichever exists.
+/// "Strip chip" means the `a2xx` products - not a physical position: measured
+/// on a PH18-73, the light on this chip is the **front strip and the hand
+/// rest** (§21), and the bar along the rear edge hangs off the logo chip
+/// (§23). So this answers "is there a Darfon USB bar to write", which is what
+/// the page needs, and never "where is it".
+///
+/// This is a second light bar, not the one `hardware::light_bar` writes over
+/// WMI: that path needs facer's `/dev/acer-gkbbl-0` and a firmware that answers
+/// WMI method 20, and a PH18-73 has neither. The two never overlap on a machine
+/// measured here, so a caller can ask both and take whichever exists.
 pub fn is_ring_available() -> bool {
     find_hidraw(DeviceKind::Ring).is_some()
 }
@@ -385,26 +398,47 @@ fn with_report_id(content: [u8; darfon::FEATURE_LEN]) -> [u8; REPORT_LEN] {
 }
 
 /// [`darfon::strip_command`]'s reports with the leading report ID this module
-/// puts on every wire write.
+/// puts on every wire write, kept grouped by the chip each group belongs to.
 fn strip_frames(
     light: darfon::StripLight,
     effect: darfon::StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
-) -> Vec<[u8; REPORT_LEN]> {
+) -> Vec<(DeviceKind, Vec<[u8; REPORT_LEN]>)> {
     darfon::strip_command(light, effect, brightness, color)
-        .iter()
-        .map(|content| with_report_id(*content))
+        .into_iter()
+        .map(|write| {
+            (
+                chip_device(write.chip),
+                write.frames.iter().map(|content| with_report_id(*content)).collect(),
+            )
+        })
         .collect()
 }
 
-/// Puts `effect` on the rear strip, in one colour at `brightness_pct`.
+/// Which of this module's device lookups finds the node a strip address lives
+/// on. The strip chip is the one upstream calls the ring device; the rear bar
+/// shares the logo chip, so "the strip" is not one node on this chassis.
+fn chip_device(chip: darfon::StripChip) -> DeviceKind {
+    match chip {
+        darfon::StripChip::Strip => DeviceKind::Ring,
+        darfon::StripChip::Logo => DeviceKind::Logo,
+    }
+}
+
+/// Puts `effect` on the strip light `light`, in one colour at `brightness_pct`.
 ///
 /// The strip runs its animation inside its own controller, so a colour write
 /// alone cannot stop it - the effect report can. That is the whole point of
 /// [`darfon::StripEffect::Off`]: measured on a PH18-73, the strip's own boot
 /// animation goes dark on the effect frame and stays dark, while colour
 /// writes on their own leave it cycling.
+///
+/// One light can span two nodes ([`darfon::StripChip`]), so this writes each
+/// chip it has a node for. A chassis with only one of the two chips - every
+/// model but the PH18-73, as far as has been measured - gets the writes for the
+/// chip it has and skips the other; an error is only reported when neither
+/// answered, so a missing second bar cannot fail a page.
 pub fn set_strip(
     light: darfon::StripLight,
     effect: darfon::StripEffect,
@@ -413,9 +447,22 @@ pub fn set_strip(
     green: u8,
     blue: u8,
 ) -> Result<(), String> {
-    let (file, path) = open(DeviceKind::Ring)?;
-    let frames = strip_frames(light, effect, brightness_pct, (red, green, blue));
-    send_sequence(DeviceKind::Ring, &file, &path, &frames)
+    let groups = strip_frames(light, effect, brightness_pct, (red, green, blue));
+    let mut last_error = None;
+    let mut written = 0usize;
+    for (kind, frames) in groups {
+        match open(kind) {
+            Ok((file, path)) => match send_sequence(kind, &file, &path, &frames) {
+                Ok(()) => written += 1,
+                Err(error) => last_error = Some(error),
+            },
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if written == 0 {
+        return Err(last_error.unwrap_or_else(|| "no strip node to write".to_string()));
+    }
+    Ok(())
 }
 
 /// The last frame the strip stored, read back with `HIDIOCGFEATURE`.
@@ -1015,9 +1062,11 @@ mod tests {
     fn the_logo_mode_bytes_are_the_class_table_and_the_watched_ones() {
         // 0x01 holds a colour (watched), 0x02 is the class's BREATHING and left
         // the logo showing nothing on a PH18-73 (which is the "breathing stays
-        // off" report), 0x03 and 0x04 were watched cycling colour through the
-        // hue range. Off is not a mode here: the logo's dark state is written by
-        // `darfon::LOGO_MODE_OFF` together with black lamp frames.
+        // off" report), 0x03 and 0x04 light it; the colour cycling this file
+        // once recorded for those two has not been reproduced under the
+        // corrected window design, and is marked unconfirmed rather than
+        // asserted (findings §23). Off is not a mode here: the logo's dark
+        // state is written by `darfon::LOGO_MODE_OFF` with black lamp frames.
         assert_eq!(LogoEffect::Static.wire_code(), 0x01);
         assert_eq!(LogoEffect::Breathing.wire_code(), 0x02);
         assert_eq!(LogoEffect::Snake.wire_code(), 0x03);
@@ -1293,32 +1342,54 @@ mod tests {
 
     #[test]
     fn the_strip_sequence_is_the_one_the_device_echoed_back() {
-        // Off at brightness 0 on a PH18-73, written to /dev/hidraw5 and read
-        // back as `00 08 05 00 05 00 40 01 ac` - the last report here,
-        // checksum included, is what the device stored.
-        let frames = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
-        assert_eq!(frames.len(), darfon::ZONES.len() * 4, "four reports per zone");
-        for (zone, frame) in frames.chunks(4).enumerate() {
-            let zone = darfon::ZONES[zone];
-            assert_eq!(frame[0][1], 0x08, "zone brightness first");
-            assert_eq!(frame[0][2], 0x00);
-            assert_eq!(frame[1][1], 0x14, "then the colour, in both slots");
-            assert_eq!(frame[2][1], 0x14);
-            // The checksum follows the zone: bytes 0..6 sum one higher per
-            // zone, so its complement is one lower.
-            assert_eq!(
-                frame[3],
-                [0x00, 0x08, 0x05, zone, 0x05, 0x00, 0x40, 0x01, 0xAC - zone]
-            );
+        // Off at brightness 0 on a PH18-73. The frame pinned for the strip chip
+        // is the one whose write the camera attributed to the front zone (§21),
+        // and the one pinned for the logo chip is the one whose write lit the
+        // rear bar (§23). That a node answers `HIDIOCGFEATURE` with exactly the
+        // last frame it was given is measured separately (§13), so these bytes
+        // are stored device state, not only this module's arithmetic.
+        let groups = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(groups.len(), 2, "the two bars are two nodes on this chassis");
+        let total: usize = groups.iter().map(|(_, frames)| frames.len()).sum();
+        assert_eq!(total, darfon::frames_for(darfon::StripLight::All));
+        for (kind, frames) in &groups {
+            assert_eq!(frames.len(), 4, "one address per chip on this board");
+            assert_eq!(frames[0][1], 0x08, "zone brightness goes first");
+            assert_eq!(frames[1][1], 0x14, "then the colour, in both slots");
+            assert_eq!(frames[2][1], 0x14);
+            assert!(frames.iter().all(|frame| frame[0] == 0x00), "report ID leads");
         }
-        // Every report carries the report ID the kernel wants as a leading 0.
-        assert!(frames.iter().all(|frame| frame[0] == 0x00));
+        assert_eq!(groups[0].0, DeviceKind::Ring);
+        assert_eq!(groups[1].0, DeviceKind::Logo);
+        assert_eq!(
+            groups[0].1[3],
+            [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB],
+            "front strip: the zone the camera attributed to it"
+        );
+        assert_eq!(
+            groups[1].1[3],
+            [0x00, 0x08, 0x05, 0x5d, 0x05, 0x00, 0x40, 0x01, 0x4F],
+            "rear bar: only the whole-bar selector answers on the logo chip"
+        );
     }
 
     #[test]
-    fn the_strip_effect_report_of_zone_zero_is_the_measured_bytes() {
-        let frames = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
-        assert_eq!(frames[3], [0x00, 0x08, 0x05, 0x00, 0x05, 0x00, 0x40, 0x01, 0xAC]);
+    fn the_strip_effect_report_of_the_front_zone_is_the_measured_bytes() {
+        let groups = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(groups[0].1[3], [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB]);
+    }
+
+    #[test]
+    fn a_strip_address_names_exactly_one_node_of_this_chassis() {
+        // The dispatch `set_strip` performs, without opening anything: an
+        // address's chip must resolve to a different device lookup, or the
+        // grouping above would put the rear bar's bytes on the front's node.
+        assert_eq!(chip_device(darfon::StripChip::Strip), DeviceKind::Ring);
+        assert_eq!(chip_device(darfon::StripChip::Logo), DeviceKind::Logo);
+        assert_ne!(
+            darfon::StripChip::Strip.products(),
+            darfon::StripChip::Logo.products()
+        );
     }
 
     /// The same lookup, sequence and read-back against the real device.
@@ -1366,7 +1437,16 @@ mod tests {
         set_strip(darfon::StripLight::All, darfon::StripEffect::Off, 0, 0, 0, 0)
             .expect("the strip refused the sequence");
         let after = strip_state().expect("the strip stopped answering reads");
-        let last = sent.last().unwrap();
+        // `strip_state` reads the strip chip, so the frame to compare against is
+        // that group's last report - not the sequence's, which now ends on the
+        // other node.
+        let last = sent
+            .iter()
+            .find(|write| write.chip == darfon::StripChip::Strip)
+            .expect("no strip-chip group in the command")
+            .frames
+            .last()
+            .unwrap();
         assert!(
             darfon::read_back_matches(last, &after),
             "wrote {}, device stores {} - the last report of the sequence \
