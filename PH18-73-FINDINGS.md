@@ -1826,6 +1826,40 @@ The one-byte Static/Breathing differential captured from the app (`08 02 41 …`
 those keys while static did not - the block is armed by a different path than the panel -
 but it was **not** the addressing fix, and arms B-D are what proved that.
 
+## 31. Owner's acceptance pass on the fixed build (2026-12-05 20:2x, `/opt` at `f3970bc`)
+
+Works, as reported from the machine:
+
+- **Keyboard `Static` recolours the panel and the WASD block together**, and the brightness
+  slider carries both; the fix is accepted.
+- **`Off` works for every light control** - keyboard, both bars, the logo.
+- **The cover logo "is now working perfectly"**, which is the per-lamp grammar plus the
+  three effects the page now offers (`Static`, `Breathing`, `Snake`) with `Wave` removed.
+- **The front bar's static colours are correct** ("work perfectly").
+
+Two defects stay open:
+
+1. **Keyboard animations still land on the WASD block only**; the panel keeps the last
+   static colour. The captured traffic says why the split exists at all: the app's effect
+   report arms a *zone* named by the effect byte (`08 02 41 …` / `08 02 42 …`), and zone
+   `01` - the panel - never receives a mode. The vendor's per-zone family
+   `08 02 01 05 <percent> <mode> 01` is the candidate carrier, but **which mode bytes
+   animate this keyboard is untraced**: the 13-mode sweep in §19 found no movement, and
+   that sweep is now known to have been arming zones rather than setting modes.
+2. **The rear strip runs a rainbow whatever the Light bar page selects**, and the page's
+   animation choices do not change it ("they always keep the same as static"). The
+   same product's other two interfaces are `05 59 09 01` collections (Generic Desktop
+   usage `0x59`), not vendor lighting channels, so this is not a wrong-interface write.
+   The reference remains §23's measured-solid pair - `08 05 5D 05 <pct> 00 01` plus
+   `14 5D 00 R G B 00`, which painted the bar a solid blue over 5,169 px - so the
+   diagnosis is a byte diff between those frames and the app's own bar traffic, captured
+   through the same `hidlog.c` logger with the page driven by verified clicks.
+
+**Instrument state for this pass:** the mid camera had been moved off the deck again (the
+frame showed a shelf and the chassis edge-on), so these judgements rest on the owner's eyes
+and on the app's wire bytes, not on pixels - which is the right instrument for four keycaps
+and a rear edge behind a hinge, and the wrong one for nothing else here.
+
 **Instrument caveat, applied to this section.** The scene changed between the 29,128 px
 measurement (18:1x) and a variance run at 18:4x: the same write then reported 669 lit px
 and the only "moving" pixels were a 2 px column at the old band's left edge; the frame
