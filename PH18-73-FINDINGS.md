@@ -1371,6 +1371,22 @@ derive the region from the lit subject (a green write against logo-off) and got
 extent gate checked a minimum and no maximum, so it passed a degenerate region —
 a gate hole worth fixing in any future run.
 
+**Isolation, verified on the chassis once the control existed** (`split-check.py`,
+mean luminance of each band over 25 frames):
+
+| arm | front band | rear band |
+|---|---|---|
+| both dark | 181.8 | 75.4 |
+| front only, red (`a21a` `0x01`) | **221.8 (+40.0)**, R 20→48 | 75.6 (**+0.2**) |
+| rear only, blue (`a01a` `0x5D`) | 182.4 (**+0.7**) | **83.4 (+8.0)**, B 28→31 |
+| after the off frames | 182.2 (+0.5) | 76.8 (+1.4) |
+
+Each choice lights its own bar and nothing else, and `Off` takes both down. The
+rear band's own response is small (+8.0) because it is spill, but the cross-talk
+into it is smaller (+0.7) - and it is the front band's strong, well-posed signal
+(+40.0) that makes the front arm a usable control for reading the rear arm's
+near-nulls.
+
 **Code consequence** (this pass, not a note): `darfon::StripLight` now names
 `(chip, zone)` pairs — `FrontStrip = (Strip, 0x01)`, `RearBar = (Logo, 0x5D)`,
 `All` = both — and `strip_command` returns `StripWrite` groups so a caller cannot
