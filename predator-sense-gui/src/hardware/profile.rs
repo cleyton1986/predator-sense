@@ -1468,10 +1468,20 @@ pub fn request_calibration(
 ) -> std::sync::mpsc::Receiver<
     Result<crate::hardware::thermal_profile::Calibration, String>,
 > {
-    enqueue(
-        ApplyGuard::calibration(),
+    enqueue_calibration(
+        coherent_profile,
         crate::hardware::thermal_profile::calibrate,
     )
+}
+
+fn enqueue_calibration<T: Send + 'static>(
+    read_profile: impl FnOnce() -> Option<PowerProfile> + Send + 'static,
+    calibrate: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<T, String>> {
+    enqueue(ApplyGuard::calibration(), move || {
+        let _snapshot = CalibrationSnapshot::capture(read_profile);
+        calibrate()
+    })
 }
 
 static APPLIER: OnceLock<InOrder> = OnceLock::new();
@@ -1495,17 +1505,61 @@ fn enqueue<T: Send + 'static>(
 /// The last mode a switch was asked for, for [`intended_profile`].
 static LAST_REQUESTED: Mutex<Option<PowerProfile>> = Mutex::new(None);
 
-/// The mode the machine is in or on its way to: while switches are queued or
-/// running, the last one asked for; otherwise [`coherent_profile`]. For a
-/// caller that snapshots the mode to put it back later (the Turbo key), so it
-/// does not remember a mode a queued switch is about to replace.
+/// The coherent mode before the active calibration started probing.
+/// The outer option distinguishes an inactive calibration from one that
+/// started with no coherent profile.
+static CALIBRATION_SNAPSHOT: Mutex<Option<Option<PowerProfile>>> =
+    Mutex::new(None);
+
+/// Lives on the switching worker for the entire calibration, including
+/// restoration and saving. Cleared on every exit path.
+struct CalibrationSnapshot;
+
+impl CalibrationSnapshot {
+    fn capture(read_profile: impl FnOnce() -> Option<PowerProfile>) -> Self {
+        let mut snapshot = CALIBRATION_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        *snapshot = Some(read_profile());
+        Self
+    }
+}
+
+impl Drop for CalibrationSnapshot {
+    fn drop(&mut self) {
+        *CALIBRATION_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The mode the machine is in or on its way to: the latest requested switch,
+/// the mode before an active calibration, or the live coherent profile.
+/// Used by the Turbo key to remember which mode to restore.
 pub fn intended_profile() -> Option<PowerProfile> {
+    intended_profile_with(coherent_profile)
+}
+
+fn intended_profile_with(
+    read_profile: impl FnOnce() -> Option<PowerProfile>,
+) -> Option<PowerProfile> {
     if profile_switch_in_flight() {
         if let Some(asked) = *LAST_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) {
             return Some(asked);
         }
     }
-    coherent_profile()
+
+    // Holding this lock during the fallback read prevents calibration
+    // from starting its probes between the snapshot check and that read.
+    let snapshot = CALIBRATION_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    match *snapshot {
+        Some(profile) => profile,
+        None => read_profile(),
+    }
 }
 
 /// Ends a switch: it stops counting as in flight before its result is
@@ -2191,11 +2245,18 @@ mod tests {
         let (probe_started_tx, probe_started_rx) = mpsc::channel();
         let (probe_release_tx, probe_release_rx) = mpsc::channel();
 
-        let calibration = enqueue(ApplyGuard::calibration(), move || {
-            probe_started_tx.send(()).unwrap();
-            probe_release_rx.recv().unwrap();
-            Err::<(), String>("measurement failed".into())
-        });
+        let calibration = enqueue_calibration(
+            || {
+                // Capture only after the preceding switch has finished.
+                assert!(!profile_switch_in_flight());
+                Some(PowerProfile::Quiet)
+            },
+            move || {
+                probe_started_tx.send(()).unwrap();
+                probe_release_rx.recv().unwrap();
+                Err::<(), String>("measurement failed".into())
+            },
+        );
 
         assert!(apply_in_flight());
 
@@ -2218,6 +2279,33 @@ mod tests {
         assert!(apply_in_flight());
         assert!(!profile_switch_in_flight());
 
+        // The CPU remains in Quiet while calibration probes Balanced.
+        // On uncalibrated firmware with all five static indices, the live
+        // reconciliation cannot name a coherent mode during this probe.
+        let probe_read = || {
+            let cpu = Some(PowerProfile::Quiet);
+            reconcile(
+                firmware_reading_from(
+                    Some(1),
+                    cpu,
+                    None,
+                    || vec![0, 1, 4, 5, 6],
+                ),
+                cpu,
+            )
+        };
+
+        assert_eq!(probe_read(), None);
+        assert_eq!(
+            intended_profile_with(probe_read),
+            Some(PowerProfile::Quiet),
+        );
+
+        let original_request = LAST_REQUESTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(PowerProfile::Turbo);
+
         let (next_started_tx, next_started_rx) = mpsc::channel();
 
         let next = enqueue(ApplyGuard::new(), move || {
@@ -2229,6 +2317,15 @@ mod tests {
             next_started_rx.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+
+        let intended = intended_profile_with(|| {
+            panic!("a queued request must take precedence")
+        });
+
+        *LAST_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) =
+            original_request;
+
+        assert_eq!(intended, Some(PowerProfile::Turbo));
 
         probe_release_tx.send(()).unwrap();
 
@@ -2246,7 +2343,53 @@ mod tests {
 
         assert!(!apply_in_flight());
         assert!(!profile_switch_in_flight());
-}
+
+        // A failed calibration must not leave the snapshot behind.
+        assert_eq!(
+            intended_profile_with(|| Some(PowerProfile::Balanced)),
+            Some(PowerProfile::Balanced),
+        );
+    }
+
+    #[test]
+    fn calibration_snapshot_preserves_an_unknown_original_profile() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _turn = IN_FLIGHT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(5);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let calibration = enqueue_calibration(
+            || None,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+        );
+
+        started_rx.recv_timeout(timeout).unwrap();
+
+        // An unknown original profile must not be replaced by a
+        // seemingly coherent intermediate probe state.
+        assert_eq!(
+            intended_profile_with(|| Some(PowerProfile::Balanced)),
+            None,
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(calibration.recv_timeout(timeout).unwrap(), Ok(()));
+
+        // Successful calibration must also discard its snapshot.
+        assert!(!apply_in_flight());
+        assert_eq!(
+            intended_profile_with(|| Some(PowerProfile::Quiet)),
+            Some(PowerProfile::Quiet),
+        );
+    }
 
     #[test]
     fn a_cpufreq_reading_serves_callers_for_a_moment_only() {
