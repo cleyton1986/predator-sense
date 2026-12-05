@@ -1533,6 +1533,16 @@ which `--diagnose-lighting --probe` does (it opens read-only and writes nothing)
   returns `01 65` — one target, id `0x65`, which the vendor's own table calls
   **`ModeKeyLED`** (`ec_lighting::target_name`).
 
+**Can our rule win? Measured, no.** A temporary rule added after ASense's
+(`99-tmp-predator-ec-test.rules`, `OWNER="subes", GROUP="input", MODE="0660"`), a
+`udevadm control --reload-rules` and a change event scoped to that one device
+left the node `crw------- root:root` and `open()` still `EACCES`. The file was
+removed, reloaded and the state confirmed identical to before, so the experiment
+left nothing behind. The two ways in are therefore: change ASense's rule (a
+policy decision about who may touch lighting controllers on this box), or reach
+the EC through the app's existing privileged helper — no machine-state change,
+new code instead.
+
 **Consequence for #106, and it narrows the work:** on this chassis the EC is *not*
 another route to the lights in question — it advertises only the mode-key LED.
 The front strip and hand rest are `0d62:a21a` zone `0x01`, the rear bar and the
