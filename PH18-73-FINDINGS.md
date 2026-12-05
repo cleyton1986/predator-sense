@@ -1975,3 +1975,16 @@ animation tiles are now known not to work on the rear bar of this chassis.
 `0x5D`: 5,169 px, 5,120 of them in the rear region" measured the **logo's** pixels - the two
 lights are in the same part of that frame, and the region then in use could not separate
 them. §33's "one light state" is confirmed, with the reason: it is one lamp group.
+
+**Accepted on hardware.** The owner's check on the installed build: the rear edge now holds
+the colour the page picks. The one-lamp-group consequence is visible to him too and was the
+thing he had already reported from the other side ("both lid logo and back strip have the
+same effect") - it is the architecture, not a bug in the write.
+
+**What that leaves measured-inert, stated plainly.** On the strip chip (`a21a`) no mode byte
+animated the bar either: §23's re-run found no mode beating the static arm across two 3 s
+windows, and the official app drives its bar animations as a host-side lamp stream over the
+64-byte output report (§13), which this branch does not implement. So the Light bar page
+currently offers effect tiles that, on a PH18-73, hold a colour. The honest options are to
+drop those tiles for this chassis (as `Wave` was dropped from the logo page) or to implement
+the lamp layer; the first is a one-line list change, the second is its own lane.
