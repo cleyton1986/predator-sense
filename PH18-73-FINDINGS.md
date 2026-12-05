@@ -1928,3 +1928,50 @@ take them - the first is a design fork and is the owner's call:
   the visible state matches the last thing the user chose (fragile: two pages, one state).
 - **Implement the lamp layer** (§13's `00 41 01` + four bytes per lamp) if real, independent
   animation for these two lights is wanted. That is a lane of its own.
+
+## 34. The rear strip's address is the logo chip's LAMP zone; `0x5D` is an effect selector that rainbows (2026-12-05 21:3x-22:0x, camera on the rear edge)
+
+A working instrument at last: mid's RGB camera aimed at the acer's rear in a dark room,
+manual exposure 2000-3000, with the strip's region derived from a **lit-minus-dark**
+difference rather than guessed (1,195-5,417 px depending on framing; the logo sits
+mid-frame, the strip is the band in the lower half). One frame says everything the earlier
+reasoning could not: after writing the bar solid blue, **the lid logo came out blue and the
+rear strip showed orange-blue-green along its length.**
+
+Scored per write, on each light's own pixels (`two-light-sweep.py`; logo above y=430, strip
+below; hue spread measured column by column along the bar):
+
+| write on `0d62:a01a` | logo px / hue | strip px / hue / **spread** | reading |
+|---|---|---|---|
+| nothing (after off) | 309 / 220 | **0** | dark |
+| lamp zone `01` colour blue + mode `0x01` | 337 / 220 | **1466 / 240 / 19** | **solid blue** |
+| whole-bar `5D` colour only | 324 / 219 | 0 | nothing |
+| whole-bar `5D` effect frame mode `0x00` | 334 / 218 | 1802 / 45 / **186** | rainbow |
+| whole-bar `5D` effect frame mode `0x01` | — | 1716 / 45 / **197** | still rainbow |
+| the app's rear-bar group (`5D` end to end) | 1614 / 190 | 2031 / 48 / **183** | rainbow |
+
+The off frames take the strip to **0 px**, so it is on this chip and it is controllable -
+what the app writes is simply the wrong address and the wrong numbering for it.
+
+**Corrected architecture.** On a PH18-73 the lid logo and the rear edge are **one lamp
+group** at zone `0x01` on `0d62:a01a`; `0x5D` is the chip's *effect selector*, and writing
+an effect frame there starts a running effect that **ignores the colour** - which is exactly
+the "back strip is always on the same rainbow" report, and why §33's shared-state
+observation looked so strange from the page's point of view. The two Darfon chips also
+number their effects differently: the strip chip's `Static` is `0x00` (measured on it), the
+logo chip's lamp `Static` is `0x01`, and `Off` is `0x40` on both.
+
+**What changed in the code.** `StripLight::RearBar` (and `All`) now address
+`(StripChip::Logo, LAMP_ZONE = 0x01)` instead of `WHOLE_BAR`, and `strip_frames_for` picks
+the mode byte per chip through `lamp_mode_id()` - the strip chip keeps `StripEffect::wire_id()`,
+the logo chip gets `0x01` for everything except `Off` (`0x40`). A colour command never puts a
+`0x5D` frame on the wire, and a cell asserts that for every effect the page offers. The
+animated bytes are deliberately mapped to `Static` on the logo chip: at `0x5D` they rainbow
+the whole group, and at the lamp zone they are not registered, so a solid colour is the only
+behaviour that chip delivers there - recorded rather than hidden, and the bar page's
+animation tiles are now known not to work on the rear bar of this chassis.
+
+**Superseded.** §23's "the rear bar answers on `0d62:a01a` at the whole-bar selector
+`0x5D`: 5,169 px, 5,120 of them in the rear region" measured the **logo's** pixels - the two
+lights are in the same part of that frame, and the region then in use could not separate
+them. §33's "one light state" is confirmed, with the reason: it is one lamp group.
