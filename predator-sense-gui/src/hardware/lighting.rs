@@ -429,7 +429,7 @@ fn lights_asking(ask: Ask) -> Lights {
             && super::light_bar_zones::direct_route()
             && !renderer.bar_lost,
         light_bar: caps.light_bar,
-        other_bar: caps.light_bar && super::light_bar::has_extended_effects(),
+        other_bar: super::light_bar::effects_are_unseen(super::light_bar::transport()),
         darfon_logo: others.darfon_logo,
         ene_logo: !ene_logo.is_empty(),
         ene_logo_effects: lighting_model::LogoEffects::of(&ene_logo),
@@ -727,7 +727,7 @@ struct Found {
     /// The light bar (`capabilities.light_bar`).
     light_bar: bool,
     /// It is the PH16-72's or PH18-72's (`light_bar::has_extended_effects`), not the
-    /// PH16-71's.
+    /// PH16-71's, or its bar is the USB strip (`light_bar::effects_are_unseen`).
     other_bar: bool,
     /// The 2024 models' lid logo, and the ENE one ([`OtherLights`]).
     darfon_logo: bool,

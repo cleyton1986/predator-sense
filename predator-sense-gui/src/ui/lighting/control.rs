@@ -247,6 +247,12 @@ pub struct ControlPane {
     direction: gtk::DropDown,
     directions: gtk::StringList,
     direction_values: RefCell<Vec<u8>>,
+    /// The USB bar's "which of the two bars" row, visible only where the
+    /// machine answers on both Darfon chips.
+    bar_choice_row: gtk::Box,
+    bar_choice: gtk::DropDown,
+    bar_choices: gtk::StringList,
+    bar_choice_values: RefCell<Vec<u8>>,
     /// The one-colour keyboard's "Reverse direction".
     reverse_row: gtk::Box,
     reverse: gtk::Switch,
@@ -474,6 +480,32 @@ impl ControlPane {
             direction_row.append(&direction);
             effect_group.append(&direction_row);
 
+            // The same row shape as Direction, for a chassis whose USB bar spans
+            // two Darfon chips: which bar a colour or mode is meant for. Hidden
+            // until `show_bar_choice` says this machine has both.
+            let bar_choice_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+            bar_choice_row.add_css_class("lighting-row");
+            let bar_choice_title = gtk::Label::new(Some(t("bar_which")));
+            bar_choice_title.add_css_class("lighting-row-title");
+            bar_choice_title.set_xalign(0.0);
+            bar_choice_title.set_hexpand(true);
+            bar_choice_title.set_wrap(true);
+            let bar_choices = gtk::StringList::new(&[]);
+            let bar_choice = gtk::DropDown::new(Some(bar_choices.clone()), gtk::Expression::NONE);
+            bar_choice.set_valign(gtk::Align::Center);
+            bar_choice.set_factory(Some(&mode_select::label_factory(true)));
+            if bar_choice.find_property("list-factory").is_some() {
+                bar_choice.set_property("list-factory", mode_select::label_factory(false).to_value());
+            }
+            bar_choice.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+                bar_choice_title.upcast_ref()
+            ])]);
+            crate::ui::scroll_guard::redirect_scroll_to_page(&bar_choice);
+            bar_choice_row.append(&bar_choice_title);
+            bar_choice_row.append(&bar_choice);
+            bar_choice_row.set_visible(false);
+            effect_group.append(&bar_choice_row);
+
             let switch_row = |title: &str| {
                 let (row, _) = lighting_page::row(title, None);
                 let switch = gtk::Switch::new();
@@ -594,6 +626,10 @@ impl ControlPane {
                 direction,
                 directions,
                 direction_values: RefCell::new(Vec::new()),
+                bar_choice_row,
+                bar_choice,
+                bar_choices,
+                bar_choice_values: RefCell::new(Vec::new()),
                 reverse_row,
                 reverse,
                 audio_row,
@@ -624,6 +660,7 @@ impl ControlPane {
             bar_modes: self.facts.bar_modes.clone(),
             bar_speed: self.facts.bar_speed,
             zones: self.facts.zones,
+            bar_chips: self.facts.bar_chips,
             four_zone: self.facts.four_zone.clone(),
             cover_logo_effects: self.facts.cover_logo_effects.clone(),
             audio_sync_on: self.audio_sync_on.get(),
@@ -662,6 +699,7 @@ impl ControlPane {
         self.show_colour(&view, saved);
         self.show_speed(&view);
         self.show_direction(&view);
+        self.show_bar_choice(&view);
         self.show_switches(&view);
         self.suppress.set(false);
         self.brush_colour.show(self.brush.get(), saved);
@@ -923,6 +961,25 @@ impl ControlPane {
         }
     }
 
+    /// The "which bar" row: shown only where this machine answers on both Darfon
+    /// chips, and then with the choice its saved state holds.
+    fn show_bar_choice(&self, view: &View) {
+        let Some(choice) = view.bar_choice else {
+            self.bar_choice_row.set_visible(false);
+            return;
+        };
+        self.bar_choice_row.set_visible(true);
+        let values: Vec<u8> = choice.options.iter().map(|o| o.value).collect();
+        if *self.bar_choice_values.borrow() != values {
+            let labels: Vec<&str> = choice.options.iter().map(|o| t(o.label_key)).collect();
+            self.bar_choices.splice(0, self.bar_choices.n_items(), &labels);
+            *self.bar_choice_values.borrow_mut() = values;
+        }
+        if self.bar_choice.selected() != choice.selected as u32 {
+            self.bar_choice.set_selected(choice.selected as u32);
+        }
+    }
+
     /// Changes the edited mode's setup now. A mode that uses a theme becomes Manual, with
     /// Undo in a toast.
     fn edit_now(&self, edit: impl FnOnce(&mut LightingSetup, &Context) + 'static) {
@@ -1108,6 +1165,28 @@ impl ControlPane {
                     let light = pane.light.get();
                     pane.edit_now(move |setup, cx| {
                         control_model::set_direction(setup, cx, light, value)
+                    });
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.bar_choice.connect_selected_notify(move |dropdown| {
+                let Some(pane) = weak.upgrade() else {
+                    return;
+                };
+                if pane.suppress.get() {
+                    return;
+                }
+                let value = pane
+                    .bar_choice_values
+                    .borrow()
+                    .get(dropdown.selected() as usize)
+                    .copied();
+                if let Some(value) = value {
+                    let light = pane.light.get();
+                    pane.edit_now(move |setup, cx| {
+                        control_model::set_bar_choice(setup, cx, light, value)
                     });
                 }
             });

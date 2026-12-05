@@ -83,6 +83,9 @@ fn facts(bar: Option<BarKind>, four_zone: FourZoneFacts) -> Facts {
         bar_modes,
         bar_speed: if zones { (0, 5) } else { (1, 5) },
         zones,
+        // None of the harness's chassis models a Darfon two-chip USB bar; the
+        // row is exercised through the control-model cells instead.
+        bar_chips: false,
         four_zone,
         cover_logo_effects: crate::hardware::lighting::COVER_LOGO_EFFECTS.to_vec(),
     }

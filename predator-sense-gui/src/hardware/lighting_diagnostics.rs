@@ -19,6 +19,7 @@
 //! mode key, so only parsing the report descriptor tells whether it exists.
 
 use predator_sense_protocol::ec_lighting;
+use predator_sense_protocol::{darfon, sunrex};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -218,6 +219,8 @@ fn page_label(page: u16) -> Option<&'static str> {
     match page {
         EC_LIGHTING_USAGE_PAGE => Some("EC lighting controller (PredatorSense 5.x)"),
         EC_STATUS_USAGE_PAGE => Some("EC status (mode key)"),
+        darfon::VENDOR_USAGE_PAGE => Some("Darfon lighting (cover logo / Infinity Ring)"),
+        sunrex::VENDOR_USAGE_PAGE => Some("Sunrex keyboard"),
         _ => None,
     }
 }
@@ -296,6 +299,26 @@ pub fn format_node(node: &HidrawNode, out: &mut String) {
             .map(|l| format!("  <- {l}"))
             .unwrap_or_default();
         let _ = writeln!(out, "  collection 0x{page:04X}:0x{usage:04X}{label}");
+    }
+    // For a Darfon device the report has to say which of its two or three
+    // interfaces can actually be written. On a PH18-73 the vendor collection
+    // sits on interface 0 while the kernel lists interface 1 first, and a
+    // frame sent to that node is refused - the difference between "no
+    // lighting on this machine" and a working strip in an issue report.
+    if node
+        .hid_id
+        .as_deref()
+        .is_some_and(|id| id.contains(&format!("{:08X}", darfon::VENDOR)))
+    {
+        let _ = writeln!(
+            out,
+            "  Darfon lighting: {}",
+            if summary.has_usage_page(darfon::VENDOR_USAGE_PAGE) {
+                "this interface takes feature reports"
+            } else {
+                "no vendor collection here - a frame sent to this node is refused"
+            }
+        );
     }
     if summary.has_usage_page(EC_LIGHTING_USAGE_PAGE) {
         let _ = writeln!(out, "  ** EC lighting controller (PredatorSense 5.x) **");
@@ -441,6 +464,82 @@ pub fn format_probe(outcome: &ProbeOutcome, out: &mut String) {
     }
 }
 
+/// What this app's own lookups decide about the machine it is running on.
+///
+/// The node listing above answers "what is connected"; this answers "what the
+/// app would do about it", which is the question an issue report usually needs:
+/// a chassis can have the right devices and still be driven through the wrong
+/// interface, and that is invisible in a plain sysfs dump. Computed from the
+/// same functions the app uses, and it only reads sysfs - nothing is opened
+/// and no ioctl is issued, so the default report keeps that promise.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DetectionSummary {
+    /// The bar transport the app picks (`light_bar::transport()`).
+    pub bar_transport: Option<&'static str>,
+    /// The node a strip write would go to.
+    pub strip_node: Option<String>,
+    /// The node the rear bar is written on - a bar-capable logo chip. None on a
+    /// chassis without one; on the PH18-73 it is the same node as `logo_node`,
+    /// because one chip carries the logo and that bar.
+    pub rear_bar_node: Option<String>,
+    /// The node a cover-logo write would go to.
+    pub logo_node: Option<String>,
+    /// The node a keyboard write would go to.
+    pub keyboard_node: Option<String>,
+    /// Whether an ENEK5130 I2C-HID controller is present at all. Which targets
+    /// it advertises is a `--probe` question.
+    pub hid_rgb_present: bool,
+}
+
+/// [`DetectionSummary`] as the app's own code computes it on this machine.
+pub fn detect_for_report() -> DetectionSummary {
+    let shown = |path: Option<std::path::PathBuf>| path.map(|p| p.display().to_string());
+    DetectionSummary {
+        bar_transport: crate::hardware::light_bar::transport().map(|t| t.label()),
+        strip_node: shown(crate::hardware::magic_rgb::ring_node()),
+        rear_bar_node: shown(crate::hardware::magic_rgb::rear_bar_node()),
+        logo_node: shown(crate::hardware::magic_rgb::logo_node()),
+        keyboard_node: shown(crate::hardware::magic_rgb::keyboard_node()),
+        hid_rgb_present: crate::hardware::hid_rgb::is_available(),
+    }
+}
+
+fn format_detection(summary: &DetectionSummary, out: &mut String) {
+    let _ = writeln!(out, "what this app would drive:");
+    let _ = writeln!(
+        out,
+        "  light bar: {}",
+        summary.bar_transport.unwrap_or("no transport it can reach")
+    );
+    for (label, node) in [
+        ("USB front strip and hand rest", &summary.strip_node),
+        ("USB rear bar", &summary.rear_bar_node),
+        ("USB cover logo", &summary.logo_node),
+        ("USB keyboard", &summary.keyboard_node),
+    ] {
+        let _ = writeln!(out, "  {label}: {}", node.as_deref().unwrap_or("(no device)"));
+    }
+    if summary.rear_bar_node.is_some() && summary.rear_bar_node == summary.logo_node {
+        // Not a duplicate line: on this chassis one Darfon chip carries the lid
+        // logo *and* the rear bar, while the front strip is a second chip
+        // (`PH18-73-FINDINGS.md` §23). Saying so beats a reader assuming a bug.
+        let _ = writeln!(
+            out,
+            "    (the rear bar and the cover logo share that node and its lamp zone 0x01 - one light group: a colour written for one paints both; the front strip is a different chip)"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  ENEK5130 I2C-HID: {}",
+        if summary.hid_rgb_present {
+            "present (which targets it advertises needs --probe)"
+        } else {
+            "absent"
+        }
+    );
+    let _ = writeln!(out);
+}
+
 /// Builds the whole report from sysfs and `/dev`. With `probe`, also reads
 /// feature report `A1` of each `0xFF5A` node (see [`probe_node`]).
 pub fn report(probe: bool) -> String {
@@ -488,6 +587,8 @@ pub fn report(probe: bool) -> String {
         }
     );
     let _ = writeln!(out);
+
+    format_detection(&detect_for_report(), &mut out);
 
     let mut names: Vec<String> = fs::read_dir(HIDRAW_CLASS)
         .map(|entries| {
@@ -695,6 +796,96 @@ mod tests {
         assert!(!out.contains("EC lighting controller"));
         assert!(out.contains("EC status (mode key)"));
         assert!(!out.contains("descriptor hex"));
+    }
+
+    /// The strip's real descriptor, read off a PH18-73's interface 0
+    /// (`/sys/class/hidraw/hidraw5/device/report_descriptor`) on 2026-12-04:
+    /// Usage Page 0xFF01, Usage 0x01, a 64-byte input report, a 64-byte output
+    /// report and an 8-byte feature report.
+    const STRIP_INTERFACE: [u8; 31] = [
+        0x06, 0x01, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95,
+        0x40, 0x09, 0x20, 0x81, 0x02, 0x09, 0x21, 0x91, 0x02, 0x09, 0x22, 0x95, 0x08, 0xB1, 0x02,
+        0xC0,
+    ];
+
+    #[test]
+    fn a_darfon_interface_says_whether_it_takes_a_frame() {
+        let strip = HidrawNode {
+            name: "hidraw5".into(),
+            hid_id: Some("0003:00000D62:0000A21A".into()),
+            hid_name: Some("Darfon InfiniteRing".into()),
+            descriptor: Some(STRIP_INTERFACE.to_vec()),
+        };
+        let mut out = String::new();
+        format_node(&strip, &mut out);
+        assert!(out.contains("usage pages: 0xFF01"), "{out}");
+        assert!(
+            out.contains("Darfon lighting (cover logo / Infinity Ring)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("this interface takes feature reports"),
+            "{out}"
+        );
+
+        // The same product's other interface: no vendor collection, so the
+        // report says the frame would be refused there.
+        let other = HidrawNode {
+            descriptor: Some(vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0]),
+            ..strip
+        };
+        let mut out = String::new();
+        format_node(&other, &mut out);
+        assert!(
+            out.contains("a frame sent to this node is refused"),
+            "{out}"
+        );
+        assert!(!out.contains("takes feature reports"), "{out}");
+    }
+
+    #[test]
+    fn the_detection_section_names_the_transport_and_the_nodes() {
+        // The fixture is the shape a PH18-73 actually produces (measured
+        // 2026-12-04): no WMI node, the strip on hidraw5, the logo on hidraw9,
+        // the keyboard on hidraw3, and an ENEK5130 present.
+        let mut out = String::new();
+        format_detection(
+            &DetectionSummary {
+                bar_transport: Some("USB strip (no WMI node on this chassis)"),
+                strip_node: Some("/dev/hidraw5".into()),
+                rear_bar_node: Some("/dev/hidraw9".into()),
+                logo_node: Some("/dev/hidraw9".into()),
+                keyboard_node: Some("/dev/hidraw3".into()),
+                hid_rgb_present: true,
+            },
+            &mut out,
+        );
+        assert!(
+            out.contains("USB strip (no WMI node on this chassis)"),
+            "{out}"
+        );
+        assert!(out.contains("/dev/hidraw5"), "{out}");
+        assert!(out.contains("/dev/hidraw9"), "{out}");
+        // The two bars are named as two lights, and the strip chip is not
+        // labelled the rear one - that was the wrong claim this module used to
+        // print, and a report is what a maintainer triages from.
+        assert!(
+            out.contains("USB front strip and hand rest") && out.contains("USB rear bar"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("USB strip (rear)"),
+            "the old label called the front chip the rear bar: {out}"
+        );
+        assert!(out.contains("share that node"), "{out}");
+        assert!(out.contains("needs --probe"), "{out}");
+
+        // A machine the app cannot drive says so plainly.
+        let mut empty = String::new();
+        format_detection(&DetectionSummary::default(), &mut empty);
+        assert!(empty.contains("no transport it can reach"), "{empty}");
+        assert!(empty.contains("(no device)"), "{empty}");
+        assert!(empty.contains("absent"), "{empty}");
     }
 
     /// The report goes into public issues: a Bluetooth device's name, often its owner's,

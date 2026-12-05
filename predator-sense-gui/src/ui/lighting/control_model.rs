@@ -133,7 +133,11 @@ pub const PALETTE_COLOUR_KEYS: [&str; 7] = [
 ];
 
 /// The Darfon logo's effects, in its page's order (Off is its own tile, last).
-pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 2] = [LogoEffect::Static, LogoEffect::Breathing];
+/// The Darfon cover logo's effects as this chassis answers them. `Snake` (`0x03`)
+/// was watched cycling colour on a PH18-73 by its owner on 2026-12-05; `Wave`
+/// (`0x04`) lights the logo but shows no animation on the same machine, so it is
+/// not offered - the variant stays for configs that already hold it.
+pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 3] = [LogoEffect::Static, LogoEffect::Breathing, LogoEffect::Snake];
 
 /// The Helios 300 keyboard's Static, the one effect its page and the reference design show no speed
 /// for.
@@ -196,6 +200,8 @@ impl Tile {
                 .unwrap_or("chicony_effect_static"),
             Tile::MagicLogo(Some(LogoEffect::Static)) => "static_mode",
             Tile::MagicLogo(Some(LogoEffect::Breathing)) => "breath",
+            Tile::MagicLogo(Some(LogoEffect::Snake)) => "snake",
+            Tile::MagicLogo(Some(LogoEffect::Wave)) => "wave",
             Tile::CoverLogo(Some(mode)) => four_zone_label(mode),
             Tile::MagicLogo(None) | Tile::CoverLogo(None) => "light_bar_off",
         }
@@ -317,6 +323,9 @@ pub struct Facts {
     pub bar_speed: (u8, u8),
     /// The bar's zone node (`capabilities.light_bar_zones`).
     pub zones: bool,
+    /// The USB bar reaches two Darfon chips on this machine, so the page can
+    /// address one bar without the other (`light_bar::strip_has_two_chips`).
+    pub bar_chips: bool,
     /// The four-zone keyboard's, where there is one.
     pub four_zone: FourZoneFacts,
     /// The ENE logo's effects, of `lighting::COVER_LOGO_EFFECTS`, where there is one: those
@@ -334,6 +343,9 @@ pub struct Context {
     pub bar_speed: (u8, u8),
     /// The bar's zone node (`capabilities.light_bar_zones`): three colours and a direction.
     pub zones: bool,
+    /// The USB bar reaches both Darfon chips here, so the page shows which bar a
+    /// setting addresses (`Facts::bar_chips`).
+    pub bar_chips: bool,
     /// The four-zone keyboard's, where there is one.
     pub four_zone: FourZoneFacts,
     /// The ENE logo's effects (`Facts::cover_logo_effects`).
@@ -545,6 +557,25 @@ pub const BAR_DIRECTIONS: [DirectionOption; 2] = [
     },
 ];
 
+/// Which of a Darfon chassis's two USB bars a setting addresses. Offered only
+/// where the machine answers on both chips (`PH18-73-FINDINGS.md` §23): the
+/// front strip and hand rest sit on the strip chip at zone `0x01`, the bar along
+/// the rear edge on the logo chip at its whole-bar selector `0x5D`.
+pub const BAR_CHIPS: [DirectionOption; 3] = [
+    DirectionOption {
+        value: crate::hardware::light_bar::STRIP_BOTH,
+        label_key: "bar_both",
+    },
+    DirectionOption {
+        value: crate::hardware::light_bar::STRIP_FRONT,
+        label_key: "bar_front",
+    },
+    DirectionOption {
+        value: crate::hardware::light_bar::STRIP_REAR,
+        label_key: "bar_rear",
+    },
+];
+
 /// The Direction row: its choices and the one a setup holds (an unknown value shows as the
 /// first rather than as nothing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +607,10 @@ pub struct View {
     /// fast is not confirmed on the hardware.
     pub speed_ends: bool,
     pub direction: Option<Direction>,
+    /// The USB bar's "which of the two bars" row, on a chassis that answers on
+    /// both chips. None where the bar is a WMI or zone node, or where only one
+    /// chip is present.
+    pub bar_choice: Option<Direction>,
     /// The keyboard shows the per-key picture: the "Per-key colours" row with Paint.
     pub picture: bool,
     /// The one-colour keyboard's "Reverse direction" switch, and whether it is on.
@@ -609,6 +644,7 @@ pub fn view(setup: &LightingSetup, light: PreviewLight, cx: &Context) -> View {
         speed: None,
         speed_ends,
         direction: None,
+        bar_choice: None,
         picture: false,
         reverse: None,
         audio_sync: None,
@@ -670,6 +706,12 @@ pub fn view(setup: &LightingSetup, light: PreviewLight, cx: &Context) -> View {
                 }
                 if cx.zones && b.mode.uses_direction() {
                     view.direction = Some(Direction::of(&BAR_DIRECTIONS, b.direction));
+                }
+                // Only a chassis whose USB bar answers on both Darfon chips has a
+                // choice to make; on the zone node and the WMI path there is one
+                // bar, and a row asking which one would be a lie.
+                if cx.bar_chips && !cx.zones {
+                    view.bar_choice = Some(Direction::of(&BAR_CHIPS, b.strip_select));
                 }
             }
         }
@@ -1126,6 +1168,21 @@ pub fn set_direction(setup: &mut LightingSetup, cx: &Context, light: PreviewLigh
     }
 }
 
+/// Which of the two USB bars a setting addresses ([`BAR_CHIPS`]). No-op for
+/// every other light: the WMI and zone-node bars are one light.
+pub fn set_bar_choice(setup: &mut LightingSetup, cx: &Context, light: PreviewLight, value: u8) {
+    let Some(m) = manual(setup, cx) else {
+        return;
+    };
+    if light == PreviewLight::Bar && cx.bar_chips && !cx.zones {
+        bar(m).strip_select = match value {
+            predator_sense_protocol::darfon::STRIP_SELECT_FRONT
+            | predator_sense_protocol::darfon::STRIP_SELECT_REAR => value,
+            _ => predator_sense_protocol::darfon::STRIP_SELECT_BOTH,
+        };
+    }
+}
+
 /// The one-colour keyboard's "Reverse direction".
 pub fn set_reverse(setup: &mut LightingSetup, cx: &Context, on: bool) {
     if let Some(m) = manual(setup, cx) {
@@ -1225,6 +1282,7 @@ mod tests {
             bar_modes: LightBarMode::ALL.to_vec(),
             bar_speed: (0, 5),
             zones: true,
+            bar_chips: false,
             four_zone: FourZoneFacts::default(),
             cover_logo_effects: crate::hardware::lighting::COVER_LOGO_EFFECTS.to_vec(),
             audio_sync_on: false,
@@ -1536,6 +1594,61 @@ mod tests {
         choose(&mut setup, &cx(), Tile::Bar(LightBarMode::Scanner));
         assert_eq!(m(&setup).light_bar.unwrap().mode, LightBarMode::Scanner);
         assert_eq!(m(&setup).keyboard, None, "the other light untouched");
+    }
+
+    #[test]
+    fn the_bar_page_offers_the_chip_choice_only_where_both_chips_answer() {
+        // Findings §23: a PH18-73 answers on two Darfon chips, so its bar page
+        // can address one bar without the other; every other chassis this repo
+        // knows has a single bar, and for those the row must not appear - a
+        // control that changes nothing is worse than no control.
+        use crate::hardware::light_bar::STRIP_REAR;
+        let setup = manual_setup(
+            None,
+            Some(LightBarState {
+                strip_select: STRIP_REAR,
+                ..LightBarState::default()
+            }),
+        );
+        let mut two = cx();
+        two.zones = false;
+        two.bar_chips = true;
+        let choice = view(&setup, PreviewLight::Bar, &two)
+            .bar_choice
+            .expect("a chassis with both chips gets the row");
+        assert_eq!(choice.options.len(), 3);
+        assert_eq!(choice.selected, 2, "the saved choice is the one shown");
+
+        let mut one = cx();
+        one.zones = false;
+        one.bar_chips = false;
+        assert!(
+            view(&setup, PreviewLight::Bar, &one).bar_choice.is_none(),
+            "one bar, no choice to make"
+        );
+        assert!(
+            view(&setup, PreviewLight::Bar, &cx()).bar_choice.is_none(),
+            "the zone node drives one bar whatever the saved number says"
+        );
+    }
+
+    #[test]
+    fn the_bar_choice_stores_and_an_unknown_number_falls_back_to_both() {
+        use crate::hardware::light_bar::{STRIP_BOTH, STRIP_FRONT, STRIP_REAR};
+        let mut two = cx();
+        two.zones = false;
+        two.bar_chips = true;
+        let mut setup = manual_setup(None, None);
+        set_bar_choice(&mut setup, &two, PreviewLight::Bar, STRIP_FRONT);
+        assert_eq!(m(&setup).light_bar.unwrap().strip_select, STRIP_FRONT);
+        set_bar_choice(&mut setup, &two, PreviewLight::Bar, 77);
+        assert_eq!(
+            m(&setup).light_bar.unwrap().strip_select,
+            STRIP_BOTH,
+            "a hand-edited number must not silently address one bar instead of both"
+        );
+        set_bar_choice(&mut setup, &cx(), PreviewLight::Keyboard, STRIP_REAR);
+        assert!(m(&setup).keyboard.is_none(), "the row belongs to the bar");
     }
 
     #[test]
@@ -1926,20 +2039,28 @@ mod tests {
             [
                 Tile::MagicLogo(Some(LogoEffect::Static)),
                 Tile::MagicLogo(Some(LogoEffect::Breathing)),
+                Tile::MagicLogo(Some(LogoEffect::Snake)),
                 Tile::MagicLogo(None)
             ]
         );
         let labels: Vec<&str> = darfon.iter().map(|t| t.label_key()).collect();
-        assert_eq!(labels, ["static_mode", "breath", "light_bar_off"]);
+        assert_eq!(labels, ["static_mode", "breath", "snake", "light_bar_off"]);
         let icons: Vec<TileIcon> = darfon.iter().map(|t| t.icon()).collect();
         assert_eq!(
             icons,
             [
                 TileIcon::Effect("lighting-static-symbolic"),
                 TileIcon::Neutral,
+                TileIcon::Neutral,
                 TileIcon::Effect("lighting-off-symbolic")
             ]
         );
+        // `Wave` is deliberately absent: on a PH18-73 it lights the logo but shows
+        // no animation (owner-observed 2026-12-05), and a tile that promises motion
+        // the device will not produce is the bug issue #106 is full of.
+        // Key coverage across the language tables is not asserted here — the
+        // i18n module has no per-language lookup to test against. `snake` was
+        // added beside `breath` in each of the nine tables (counted: 9 each).
         let ene = tiles(PreviewLight::Logo, &logo(LogoKind::Ene));
         assert_eq!(
             ene,

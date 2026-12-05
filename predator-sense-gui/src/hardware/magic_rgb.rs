@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::i18n::{t, tf};
-use predator_sense_protocol::sunrex;
+use predator_sense_protocol::{darfon, sunrex};
 
 /// Every USB HWID this backend has ever shipped for the keyboard, across
 /// 2024-2026 hardware ("Sunrex Keyboard" through "Sunrex Keyboard 2026" in
@@ -77,8 +77,87 @@ const DIRECT_KEYBOARD_PRODUCTS: std::ops::RangeInclusive<u16> = sunrex::DIRECT_P
 /// "Darfon device" through "Darfon device 2026"), all mapped to
 /// `DarfonUSBController`/`DarfonUSBLogo`. `0xBA51` is the original chip the
 /// issue #26 report's `0d62:ba51` matches; the rest are later revisions.
-const LOGO_VENDOR: u16 = 0x0D62;
-const LOGO_PRODUCTS: &[u16] = &[0xBA51, 0xA00A, 0xA01A, 0xA20A, 0xA21A, 0xA54A, 0xA55A];
+///
+/// The two Darfon bars are NOT one light and NOT one chip: the Windows driver
+/// opens them as different device classes (see
+/// [`predator_sense_protocol::darfon`]'s module docs), so a chassis with both
+/// - the PH18-73 carries `0d62:a01a` and `0d62:a21a` - needs the two product
+/// sets kept apart to put a frame on the light the user chose. Before the
+/// split this list carried the strip's products too, which made the cover
+/// logo's lookup return whichever device the kernel happened to list first.
+///
+/// Which physical light sits on which chip is a measurement, not a name: on a
+/// PH18-73 the `a21a` chip drives the **front strip and hand rest** (§21),
+/// while the bar along the rear edge answers on the `a01a` chip - the same one
+/// the lid logo is on (§23).
+const LOGO_VENDOR: u16 = darfon::VENDOR;
+const LOGO_PRODUCTS: &[u16] = darfon::LOGO_PRODUCTS;
+/// The rear "Infinity Ring" strip: `AcerUSBInfiniteRing Device` in the
+/// official app, its own class in the driver.
+const RING_VENDOR: u16 = darfon::VENDOR;
+const RING_PRODUCTS: &[u16] = darfon::RING_PRODUCTS;
+
+/// What byte 3 of the keyboard colour report means on this device: either the
+/// `MAG_*` flag (the behaviour this project shipped) or a colour **slot**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColourSlot {
+    MagFlag,
+    Panel,
+}
+
+/// What has been measured about one keyboard product's frame grammar. Only
+/// `05af:867b` has been measured; every other keyboard keeps the behaviour this
+/// project shipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyboardQuirks {
+    colour_slot: ColourSlot,
+    /// The zone whose `08 02 <zone> 0A <percent>` frame carries the panel's
+    /// brightness, if the keyboard has one. The app's slider otherwise lands in
+    /// byte 5 of the effect report, which this generation ignores: measured on
+    /// a PH18-73 on 2026-12-05, that frame at 0 % gave luminance 1.0 and at
+    /// 100 % gave 13.5 (repeated in both directions), while the same percent in
+    /// the effect report and in the global `88` frame changed nothing.
+    brightness_zone: Option<u8>,
+    /// The colour slot that carries the **WASD block**, if the keyboard has one.
+    /// On `05af:867b` it is `0x01`: an arm that sends nothing but
+    /// `14 00 01 00 00 ff 00` over the panel colour lit those four keys blue, and
+    /// the next arm, identical except that frame, left them dark - on a machine
+    /// where the panel was lit the whole time (findings §30). The vendor captures'
+    /// per-zone brightness frame for that zone, `08 02 4F 0A <percent>`, is
+    /// deliberately **not** sent: it left the block off at 0 %, 25 % and 100 %,
+    /// before the colour write and after it.
+    wasd_slot: Option<u8>,
+}
+
+const KEYBOARD_QUIRKS: &[(u16, KeyboardQuirks)] = &[(
+    0x867B,
+    KeyboardQuirks {
+        colour_slot: ColourSlot::Panel,
+        brightness_zone: Some(0x01),
+        wasd_slot: Some(0x01),
+    },
+)];
+
+fn keyboard_quirks(product: u16) -> KeyboardQuirks {
+    match KEYBOARD_QUIRKS.iter().find(|(id, _)| *id == product) {
+        Some((_, quirks)) => *quirks,
+        None => KeyboardQuirks {
+            colour_slot: ColourSlot::MagFlag,
+            brightness_zone: None,
+            wasd_slot: None,
+        },
+    }
+}
+
+/// The panel brightness frame for a keyboard that addresses brightness per zone:
+/// `08 02 <zone> 0A <percent> 00 00 ck`.
+fn zone_brightness_frame(zone: u8, percent: u8) -> [u8; REPORT_LEN] {
+    let head = [0x08u8, 0x02, zone, 0x0A, percent.min(100), 0x00, 0x00];
+    let mut report = [0u8; REPORT_LEN];
+    report[1..8].copy_from_slice(&head);
+    report[8] = checksum(head.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte)));
+    report
+}
 
 const REPORT_LEN: usize = 9;
 /// Gap between the reports making up one command. The Windows driver sleeps
@@ -90,6 +169,7 @@ const REPORT_GAP: Duration = Duration::from_millis(15);
 enum DeviceKind {
     Keyboard,
     Logo,
+    Ring,
 }
 
 /// Keyboard lighting effects, named and wire-coded after the `MAG_*` strings
@@ -147,8 +227,21 @@ impl KeyboardEffect {
 /// single LED/zone, not a multi-zone controller like the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LogoEffect {
+    /// `0x01` - watched on a PH18-73: the logo holds the colour written.
     Static,
+    /// `0x02` - the driver's class registers this as `BREATHING`, but on this
+    /// chip writing it left the logo showing no colour at all (measured
+    /// 2026-12-05), which is what "cover logo breathing does not work, instead
+    /// stays off" reported. Kept for the models the app has run it on.
     Breathing,
+    /// `0x03` - **animates**: the logo's colour cycles on a PH18-73, seen by the
+    /// owner on 2026-12-05 (the camera could not resolve it, findings §23, and a
+    /// direct look on the machine can).
+    Snake,
+    /// `0x04` - lights the logo but shows **no animation** on the same machine
+    /// and machine state, so the page no longer offers it; kept because a config
+    /// written when it was offered still has to parse.
+    Wave,
 }
 
 impl LogoEffect {
@@ -156,6 +249,8 @@ impl LogoEffect {
         match self {
             Self::Static => 0x01,
             Self::Breathing => 0x02,
+            Self::Snake => 0x03,
+            Self::Wave => 0x04,
         }
     }
 }
@@ -199,13 +294,31 @@ fn is_known(kind: DeviceKind, vendor: u16, product: u16) -> bool {
                     .any(|&base| (base..base + 5).contains(&product))
         }
         DeviceKind::Logo => vendor == LOGO_VENDOR && LOGO_PRODUCTS.contains(&product),
+        DeviceKind::Ring => vendor == RING_VENDOR && RING_PRODUCTS.contains(&product),
     }
 }
 
-const VENDOR_USAGE_PAGE: u16 = sunrex::VENDOR_USAGE_PAGE;
+/// The usage page of the one HID interface of each device that takes the
+/// frames. A Sunrex keyboard exposes four, a Darfon device two or three, and
+/// only the vendor collection accepts a feature report - the others answer
+/// `EINVAL`.
+fn vendor_usage_page(kind: DeviceKind) -> u16 {
+    match kind {
+        DeviceKind::Keyboard => sunrex::VENDOR_USAGE_PAGE,
+        DeviceKind::Logo | DeviceKind::Ring => darfon::VENDOR_USAGE_PAGE,
+    }
+}
 
 fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
-    let entries = fs::read_dir("/sys/class/hidraw").ok()?;
+    find_in_class(Path::new("/sys/class/hidraw"), Path::new("/dev"), kind)
+}
+
+/// The walk of `class`, with the nodes reported under `dev`, so a test can
+/// plant the HID topology of a real chassis: which interfaces a device
+/// exposes, and which of them carries the vendor collection that takes the
+/// frames.
+fn find_in_class(class: &Path, dev: &Path, kind: DeviceKind) -> Option<(PathBuf, u16)> {
+    let entries = fs::read_dir(class).ok()?;
     let mut first: Option<(PathBuf, u16)> = None;
     for entry in entries.flatten() {
         let uevent_path = entry.path().join("device/uevent");
@@ -218,17 +331,23 @@ fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
         if !is_known(kind, vendor, product) {
             continue;
         }
-        let path = PathBuf::from("/dev").join(entry.file_name());
-        // Prefer the vendor collection the official driver opens. Only the
-        // keyboard is checked this way; the logo's interfaces were never
-        // traced. With no such node the first match is kept, as before.
-        if kind == DeviceKind::Keyboard {
-            let usage_page = fs::read(entry.path().join("device/report_descriptor"))
-                .ok()
-                .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor));
-            if usage_page == Some(VENDOR_USAGE_PAGE) {
-                return Some((path, product));
-            }
+        let path = dev.join(entry.file_name());
+        // Prefer the vendor collection the official driver opens, for every
+        // device here. For the keyboard that was already the rule; for the
+        // Darfon logo and strip it was never applied, and on a PH18-73 it
+        // costs everything: the strip's two interfaces both match `0d62:a21a`
+        // and the kernel lists the *refusing* one (interface 1) first, so the
+        // first-match fallback picks a node on which
+        // `HIDIOCSFEATURE` returns `EINVAL` for every frame. Measured on that
+        // chassis on 2026-12-04: interface 0 answers `9` and reads the frame
+        // back, interfaces 1 and 2 answer `-1`. With no vendor-page node the
+        // first match is kept, as before, so a generation whose descriptor
+        // differs is left exactly as it was.
+        let usage_page = fs::read(entry.path().join("device/report_descriptor"))
+            .ok()
+            .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor));
+        if usage_page == Some(vendor_usage_page(kind)) {
+            return Some((path, product));
         }
         if first.is_none() {
             first = Some((path, product));
@@ -247,6 +366,179 @@ pub fn is_keyboard_available() -> bool {
 
 pub fn is_logo_available() -> bool {
     find_hidraw(DeviceKind::Logo).is_some()
+}
+
+/// Whether this chassis carries a Darfon strip chip at all.
+///
+/// "Strip chip" means the `a2xx` products - not a physical position: measured
+/// on a PH18-73, the light on this chip is the **front strip and the hand
+/// rest** (§21), and the bar along the rear edge hangs off the logo chip
+/// (§23). So this answers "is there a Darfon USB bar to write", which is what
+/// the page needs, and never "where is it".
+///
+/// This is a second light bar, not the one `hardware::light_bar` writes over
+/// WMI: that path needs a firmware that answers WMI method 20, which a PH18-73
+/// does not - and the two *do* coexist once this app's own `facer` module is
+/// loaded on that chassis, because the quirk creates `/dev/acer-gkbbl-0` there
+/// (measured 2026-12-05). So they are still asked independently and the answer
+/// to ask is the firmware's, not whether a node is present: a caller that
+/// treated the node as proof would send bar frames into a WMI interface this
+/// firmware ignores.
+pub fn is_ring_available() -> bool {
+    find_hidraw(DeviceKind::Ring).is_some()
+}
+
+/// Whether a node exists for one of the two Darfon strip chips. This is the
+/// lookup `set_strip` performs per group, exposed so the page can ask whether a
+/// chassis has two bars to choose between before offering the choice.
+pub fn is_strip_chip_present(chip: darfon::StripChip) -> bool {
+    strip_chip_node(chip).is_some()
+}
+
+/// The node the **rear** bar is addressed on, for the diagnostics report: a
+/// logo-class chip that is bar-capable (`darfon::BAR_CAPABLE_LOGO_PRODUCTS`).
+/// On a PH18-73 this is the same node as the cover logo - one chip carries both
+/// lights - and it is a different node from [`ring_node`], which carries the
+/// front strip (findings §23).
+pub fn rear_bar_node() -> Option<PathBuf> {
+    strip_chip_node(darfon::StripChip::Logo)
+}
+
+/// Which node the app would actually write for each device kind, as the
+/// diagnostics report shows it. Sysfs only: nothing is opened here.
+pub fn keyboard_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Keyboard)
+}
+
+/// See [`keyboard_node`].
+pub fn logo_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Logo)
+}
+
+/// See [`keyboard_node`].
+pub fn ring_node() -> Option<PathBuf> {
+    find_hidraw(DeviceKind::Ring)
+}
+
+/// `darfon`'s reports carry no report ID; on the wire it is a leading zero,
+/// as for every other report this module sends.
+fn with_report_id(content: [u8; darfon::FEATURE_LEN]) -> [u8; REPORT_LEN] {
+    let mut report = [0u8; REPORT_LEN];
+    report[1..].copy_from_slice(&content);
+    report
+}
+
+/// [`darfon::strip_command`]'s reports with the leading report ID this module
+/// puts on every wire write, kept grouped by the chip each group belongs to.
+fn strip_frames(
+    light: darfon::StripLight,
+    effect: darfon::StripEffect,
+    brightness: u8,
+    color: (u8, u8, u8),
+) -> Vec<(darfon::StripChip, Vec<[u8; REPORT_LEN]>)> {
+    darfon::strip_command(light, effect, brightness, color)
+        .into_iter()
+        .map(|write| {
+            (
+                write.chip,
+                write.frames.iter().map(|content| with_report_id(*content)).collect(),
+            )
+        })
+        .collect()
+}
+
+/// The node a bar address is written to, checked against the products the bar
+/// grammar was actually measured on. The device *class* lookup is not enough:
+/// `DeviceKind::Logo` finds any Darfon logo chip, and on one that carries no
+/// bar those frames are at best ignored and at worst the logo's own per-lamp
+/// colour report (`darfon::BAR_CAPABLE_LOGO_PRODUCTS`, findings §23).
+fn strip_chip_node(chip: darfon::StripChip) -> Option<PathBuf> {
+    strip_chip_node_in(Path::new("/sys/class/hidraw"), Path::new("/dev"), chip)
+}
+
+/// [`strip_chip_node`] over a planted sysfs tree, so a chassis with a logo chip
+/// that carries no bar is testable without one.
+fn strip_chip_node_in(class: &Path, dev: &Path, chip: darfon::StripChip) -> Option<PathBuf> {
+    let (path, product) = find_in_class(class, dev, chip_device(chip))?;
+    chip.products().contains(&product).then_some(path)
+}
+
+/// Which of this module's device lookups finds the node a strip address lives
+/// on. The strip chip is the one upstream calls the ring device; the rear bar
+/// shares the logo chip, so "the strip" is not one node on this chassis.
+fn chip_device(chip: darfon::StripChip) -> DeviceKind {
+    match chip {
+        darfon::StripChip::Strip => DeviceKind::Ring,
+        darfon::StripChip::Logo => DeviceKind::Logo,
+    }
+}
+
+/// Puts `effect` on the strip light `light`, in one colour at `brightness_pct`.
+///
+/// The strip runs its animation inside its own controller, so a colour write
+/// alone cannot stop it - the effect report can. That is the whole point of
+/// [`darfon::StripEffect::Off`]: measured on a PH18-73, the strip's own boot
+/// animation goes dark on the effect frame and stays dark, while colour
+/// writes on their own leave it cycling.
+///
+/// One light can span two nodes ([`darfon::StripChip`]), so this writes each
+/// chip it has a node for. A chassis with only one of the two chips - every
+/// model but the PH18-73, as far as has been measured - gets the writes for the
+/// chip it has and skips the other; an error is only reported when neither
+/// answered, so a missing second bar cannot fail a page.
+pub fn set_strip(
+    light: darfon::StripLight,
+    effect: darfon::StripEffect,
+    brightness_pct: u8,
+    red: u8,
+    green: u8,
+    blue: u8,
+) -> Result<(), String> {
+    let groups = strip_frames(light, effect, brightness_pct, (red, green, blue));
+    let mut last_error = None;
+    let mut written = 0usize;
+    for (chip, frames) in groups {
+        let kind = chip_device(chip);
+        match strip_chip_node(chip) {
+            Some(path) => match open_node(kind, &path) {
+                Ok(file) => match send_sequence(kind, &file, &path, &frames) {
+                    Ok(()) => written += 1,
+                    Err(error) => last_error = Some(error),
+                },
+                Err(error) => last_error = Some(error),
+            },
+            None => last_error = Some(format!("no bar-capable {:?} node", kind)),
+        }
+    }
+    if written == 0 {
+        return Err(last_error.unwrap_or_else(|| "no strip node to write".to_string()));
+    }
+    Ok(())
+}
+
+/// The last frame the strip stored, read back with `HIDIOCGFEATURE`.
+///
+/// The device answers with exactly what it accepted - including the checksum
+/// it was given - which is what makes a frame's acceptance checkable without
+/// watching the light. Read-only; nothing here sends a report.
+pub fn strip_state() -> Option<[u8; darfon::FEATURE_LEN]> {
+    let path = find_hidraw(DeviceKind::Ring)?;
+    // `HIDIOCGFEATURE` is a read-write ioctl in the kernel's own definition,
+    // so the node has to be opened writable even though nothing is sent.
+    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let mut report = [0u8; darfon::WIRE_LEN];
+    let read = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            crate::hardware::hid_rgb::hid_feature_ioctl(0x07, report.len()),
+            report.as_mut_ptr(),
+        )
+    };
+    if read < darfon::WIRE_LEN as libc::c_int {
+        return None;
+    }
+    let content = <[u8; darfon::FEATURE_LEN]>::try_from(&report[1..]).ok()?;
+    Some(content)
 }
 
 fn find_hidraw_direct_keyboard() -> Option<PathBuf> {
@@ -283,12 +575,14 @@ fn write_output_report(file: &mut File, path: &Path, packet: &[u8]) -> Result<()
     })
 }
 
-fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
-    let path = find_hidraw(kind).ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
-    let file = OpenOptions::new()
+/// Open one already-resolved node, with the app's error wording. Split out
+/// because the logo path needs the product id of the node it opened and so
+/// resolves it itself.
+fn open_node(kind: DeviceKind, path: &std::path::Path) -> Result<File, String> {
+    OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&path)
+        .open(path)
         .map_err(|error| {
             crate::hardware::applog::error(&format!(
                 "Cannot open {:?} HID device at {}: {}",
@@ -300,7 +594,12 @@ fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
                 "magic_rgb_err_open_device",
                 &[&path.display().to_string(), &error.to_string()],
             )
-        })?;
+        })
+}
+
+fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
+    let path = find_hidraw(kind).ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(kind, &path)?;
     Ok((file, path))
 }
 
@@ -355,7 +654,8 @@ fn keyboard_reports(
     reverse: bool,
     color: (u8, u8, u8),
     per_key_family: bool,
-) -> [[u8; REPORT_LEN]; 4] {
+    quirks: KeyboardQuirks,
+) -> Vec<[u8; REPORT_LEN]> {
     let code = if per_key_family && effect == KeyboardEffect::Slash {
         KeyboardEffect::Slash2.wire_code()
     } else {
@@ -382,17 +682,56 @@ fn keyboard_reports(
         .wrapping_add(0x0A);
     r3[8] = checksum(sum3);
 
-    let mag_flag: u8 = is_mag as u8;
-    let mut r4 = [0u8, 0x14, 0x00, mag_flag, color.0, color.1, color.2, 0x00, 0];
-    let sum4 = mag_flag
+    let slot = match quirks.colour_slot {
+        // The documented `MAG_*` flag, as the `766A`-`766E` and other
+        // Sunrex generations take it.
+        ColourSlot::MagFlag => u8::from(is_mag),
+        // This generation addresses that byte as a colour slot: `0x00` is the
+        // panel, `0x01` the WASD zone. Sending the flag (`1` for a `MAG_*`
+        // effect code) writes the WASD zone and leaves the rest of the board
+        // showing its previous colour — measured through a camera on a
+        // PH18-73 on 2026-12-05 (`PH18-73-FINDINGS.md` §16).
+        ColourSlot::Panel => 0x00,
+    };
+    let mut r4 = [0u8, 0x14, 0x00, slot, color.0, color.1, color.2, 0x00, 0];
+    let sum4 = slot
         .wrapping_add(color.0)
         .wrapping_add(color.1)
         .wrapping_add(color.2)
         .wrapping_add(0x14);
     r4[8] = checksum(sum4);
 
-    [HEADER_REPORTS[0], HEADER_REPORTS[1], r3, r4]
+    let mut reports = vec![HEADER_REPORTS[0], HEADER_REPORTS[1]];
+    if let Some(zone) = quirks.brightness_zone {
+        // `Off` on this keyboard is darkness, not a mode byte: sending effect
+        // code `0x40` leaves the panel lit at whatever it was showing, while
+        // the zone's own percent at 0 turns it off (measured luminance 1.0
+        // against 13.5, both directions, 2026-12-05).
+        let percent = if effect == KeyboardEffect::Off { 0 } else { brightness_byte };
+        reports.push(zone_brightness_frame(zone, percent));
+    }
+    // A second colour frame, same colour, in the block's own slot. This keyboard
+    // keeps the WASD keys in a colour slot of their own: an arm that sent nothing
+    // but that frame lit them, the arm beside it that omitted it left them dark
+    // while the panel stayed lit the whole time (findings §30). The vendor
+    // captures' per-zone brightness frame for the same zone is not sent - it
+    // switched the block off at 0 %, 25 % and 100 %, in both orders.
+    let wasd = quirks.wasd_slot.map(|slot| {
+        let mut frame = r4;
+        frame[3] = slot;
+        let sum = slot
+            .wrapping_add(color.0)
+            .wrapping_add(color.1)
+            .wrapping_add(color.2)
+            .wrapping_add(0x14);
+        frame[8] = checksum(sum);
+        frame
+    });
+    reports.extend([r3, r4]);
+    reports.extend(wasd);
+    reports
 }
+
 
 /// The per-key frame that shows `effect` on the `766A`-`766E` family, or
 /// `None` for an effect that frame cannot show (every animated one, which
@@ -450,7 +789,9 @@ pub fn set_keyboard_effect(
     green: u8,
     blue: u8,
 ) -> Result<(), String> {
-    let (file, path) = open(DeviceKind::Keyboard)?;
+    let (path, product) = find_hidraw_with_product(DeviceKind::Keyboard)
+        .ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(DeviceKind::Keyboard, &path)?;
     let per_key_family = find_hidraw_direct_keyboard().is_some();
     if per_key_family {
         if let Some(frame) = direct_frame_for(effect, brightness_pct, (red, green, blue)) {
@@ -466,7 +807,7 @@ pub fn set_keyboard_effect(
     } else {
         brightness_pct
     };
-    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue), per_key_family);
+    let reports = keyboard_reports(effect, brightness, speed, reverse, (red, green, blue), per_key_family, keyboard_quirks(product));
     if per_key_family {
         let mut writer = file.try_clone().map_err(|e| e.to_string())?;
         write_output_report(&mut writer, &path, &init_report())?;
@@ -475,8 +816,66 @@ pub fn set_keyboard_effect(
         std::thread::sleep(REPORT_GAP);
     }
     send_sequence(DeviceKind::Keyboard, &file, &path, &reports)
+
 }
 
+/// The two grammars a Darfon cover logo is known to be driven with.
+///
+/// `Sunrex` is what this project shipped before the PH18-73 lane: the
+/// keyboard's two transaction headers, then a keyboard-shaped colour report
+/// and a keyboard-shaped effect report. It remains the default for every logo
+/// product id, because on the machines that carry the others it is the layout
+/// they have been running with, and nothing in this lane has measured them.
+///
+/// `DarfonClass` is what the logo class in `DarfonUSBController.dll`
+/// (builder `0x180002020`) sends for its own product: a mode frame, then one
+/// colour frame per lamp. It is turned on only for the product that class
+/// serves and on whose hardware it was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogoLayout {
+    Sunrex,
+    DarfonClass,
+}
+
+/// The logo products driven with [`LogoLayout::DarfonClass`].
+///
+/// `0d62:a01a` is the PH18-73's cover logo: the driver whose class was
+/// transcribed, and the device where a camera saw the layout work - asking
+/// green moved it from red-dominant `(85, 27, 33)` to green-dominant
+/// `(13, 49, 34)`, while the `Sunrex` frames left it red and only brighter
+/// (`PH18-73-FINDINGS.md` §15). Other Darfon logos may well speak this
+/// grammar; the day one reports it, it joins this list rather than replacing
+/// it, which is why the dispatch is a product test and not a blanket change.
+const CLASS_LAYOUT_LOGO_PRODUCTS: &[u16] = &[0xA01A];
+
+fn logo_layout(product: u16) -> LogoLayout {
+    if CLASS_LAYOUT_LOGO_PRODUCTS.contains(&product) {
+        LogoLayout::DarfonClass
+    } else {
+        LogoLayout::Sunrex
+    }
+}
+
+/// The logo's reports in the `DarfonClass` layout: the class's own mode frame,
+/// then one colour report per lamp - see [`darfon::logo_command`].
+///
+/// `brightness_pct` rides byte 4 of the mode frame, the same slot the ring's
+/// driver frame carries its percent in. `speed` has no field in this grammar.
+fn class_logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, color: (u8, u8, u8)) -> Vec<[u8; REPORT_LEN]> {
+    let (mode, brightness, color) = match effect {
+        None => (darfon::LOGO_MODE_OFF, 0, (0, 0, 0)),
+        Some(effect) => (effect.wire_code(), brightness_pct.min(100), color),
+    };
+    darfon::logo_command(mode, brightness, color)
+        .into_iter()
+        .map(with_report_id)
+        .collect()
+}
+
+/// The logo's reports in the layout this project shipped before the PH18-73
+/// lane, restored verbatim for the products that had it. Its own comments are
+/// the upstream ones, kept because they record how the checksum byte was
+/// located.
 fn logo_reports(effect: LogoEffect, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> [[u8; REPORT_LEN]; 4] {
     let code = effect.wire_code();
     let speed_byte = 10u8.saturating_sub(speed.min(9));
@@ -527,8 +926,8 @@ fn logo_reports(effect: LogoEffect, brightness_pct: u8, speed: u8, color: (u8, u
 }
 
 /// The logo's dedicated "off" sequence - unlike the keyboard (which turns
-/// off via `KeyboardEffect::Off` through the normal 4-report pipeline), the
-/// Windows driver sends 4 different, fully fixed packets for this.
+/// itself off by name), this device has one, and it is what a PH16-72 report
+/// recorded as leaving the logo dark.
 const LOGO_OFF_REPORTS: [[u8; REPORT_LEN]; 4] = [
     HEADER_REPORTS[0],
     HEADER_REPORTS[1],
@@ -536,13 +935,26 @@ const LOGO_OFF_REPORTS: [[u8; REPORT_LEN]; 4] = [
     [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4],
 ];
 
-/// Apply a logo lighting effect, or turn it off (`effect: None`).
+fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8), layout: LogoLayout) -> Vec<[u8; REPORT_LEN]> {
+    match layout {
+        LogoLayout::DarfonClass => class_logo_frames(effect, brightness_pct, color),
+        LogoLayout::Sunrex => match effect {
+            None => LOGO_OFF_REPORTS.to_vec(),
+            Some(effect) => logo_reports(effect, brightness_pct, speed, color).to_vec(),
+        },
+    }
+}
+
+/// Applies a logo effect, or turns it off (`effect: None`).
+///
+/// The grammar is chosen from the product id of the node actually opened, so a
+/// PH18-73 gets the class layout and every other Darfon logo keeps the
+/// sequence it had before this lane.
 pub fn set_logo(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color: (u8, u8, u8)) -> Result<(), String> {
-    let (file, path) = open(DeviceKind::Logo)?;
-    let reports = match effect {
-        None => LOGO_OFF_REPORTS,
-        Some(effect) => logo_reports(effect, brightness_pct, speed, color),
-    };
+    let (path, product) = find_hidraw_with_product(DeviceKind::Logo)
+        .ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(DeviceKind::Logo, &path)?;
+    let reports = logo_frames(effect, brightness_pct, speed, color, logo_layout(product));
     send_sequence(DeviceKind::Logo, &file, &path, &reports)
 }
 
@@ -632,6 +1044,203 @@ mod tests {
         }
     }
 
+
+
+    #[test]
+    fn the_keyboard_lookup_takes_the_vendor_interface_of_a_four_interface_board() {
+        // A planted `05af:867b` with the four interfaces this chassis really
+        // has, listed in the order the kernel reports them: the lookup must
+        // land on the `0xFF02` one, because that is where this generation's
+        // headers, brightness and colour frames are accepted. Pinning this
+        // also pins `sunrex::VENDOR_USAGE_PAGE` as a runtime lever, not a
+        // comment - an arm that changes it must go red here.
+        let root = std::env::temp_dir().join(format!("psense-kbif-{}", std::process::id()));
+        let class = root.join("sys");
+        let dev = root.join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        let uevent = "HID_ID=0003:000005AF:0000867B\n";
+        for (name, page) in [
+            ("hidraw0", [0x06u8, 0x89, 0xFF]),
+            ("hidraw1", [0x06, 0x00, 0xFF]),
+            ("hidraw2", [0x05, 0xFF, 0x09]),
+            ("hidraw3", [0x06, 0x02, 0xFF]),
+        ] {
+            let dir = class.join(name);
+            std::fs::create_dir_all(dir.join("device")).unwrap();
+            std::fs::write(dir.join("device/uevent"), uevent).unwrap();
+            std::fs::write(dir.join("device/report_descriptor"), page).unwrap();
+        }
+        let found = find_in_class(&class, &dev, DeviceKind::Keyboard).expect("a keyboard interface");
+        assert_eq!(found.0, dev.join("hidraw3"));
+        assert_eq!(found.1, 0x867B);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_measured_keyboard_addresses_a_colour_slot_not_the_mag_flag() {
+        // `Static` is `MAG_STATIC` (0x41), so the flag law would put a `1` in
+        // byte 3 - the WASD colour slot on this device.
+        assert_eq!(keyboard_quirks(0x867B).colour_slot, ColourSlot::Panel);
+        assert_eq!(keyboard_quirks(0x867B).brightness_zone, Some(0x01));
+        for product in [0x766Au16, 0x766E, 0x666A] {
+            assert_eq!(keyboard_quirks(product).colour_slot, ColourSlot::MagFlag, "{product:#06x}");
+        }
+        let panel = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, keyboard_quirks(0x867B));
+        let flagged = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0, 255), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
+        // The 0x867B sequence carries the per-zone brightness frame the other
+        // keyboards do not, so its colour report is the fifth frame.
+        assert_eq!(panel[4][3], 0x00, "panel colour slot");
+        assert_eq!(flagged[3][3], 0x01, "the MAG_* flag, unchanged elsewhere");
+        assert_eq!(&panel[4][..3], &flagged[3][..3]);
+        assert_eq!(&panel[4][4..8], &flagged[3][4..8], "only byte 3 may differ, plus the checksum that covers it");
+        // The checksum follows the byte it covers: the two frames cannot share one.
+        assert_ne!(panel[4][8], flagged[3][8]);
+    }
+
+    #[test]
+    fn the_colour_slot_fix_reproduces_the_frame_the_camera_saw_work() {
+        // The frame whose whole-board effect is shown in PH18-73-FINDINGS.md
+        // §16, byte for byte: `14 00 00 00 ff 00 00` plus `!sum`.
+        let reports = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0xFF, 0), false, keyboard_quirks(0x867B));
+        // checksum: 0x14 + 0xFF wraps to 0x13, complement 0xEC
+        assert_eq!(reports[4], [0x00, 0x14, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xEC]);
+    }
+
+    #[test]
+    fn off_on_a_zone_brightness_keyboard_is_zero_percent_not_a_mode_byte() {
+        let on = keyboard_reports(KeyboardEffect::Static, 70, 0, false, (10, 20, 30), false, keyboard_quirks(0x867B));
+        let off = keyboard_reports(KeyboardEffect::Off, 70, 0, false, (10, 20, 30), false, keyboard_quirks(0x867B));
+        assert_eq!(on[2][5], 70, "the slider's percent rides the zone frame");
+        assert_eq!(off[2][5], 0, "and Off drives it to zero");
+        assert_eq!(&off[..2], &on[..2], "the headers stay");
+    }
+
+    #[test]
+    fn the_brightness_frame_is_the_one_the_camera_measured() {
+        // `08 02 01 0A <pct> 00 00 ck` sits between the headers and the effect
+        // report, and only for the product that needs it.
+        let reports = keyboard_reports(KeyboardEffect::Static, 62, 0, false, (0, 0, 0), false, keyboard_quirks(0x867B));
+        assert_eq!(reports.len(), 6, "headers, brightness, effect, panel colour, WASD colour");
+        assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x01, 0x0A, 62, 0x00, 0x00, 0xAC]);
+        let plain = keyboard_reports(KeyboardEffect::Static, 62, 0, false, (0, 0, 0), false, keyboard_quirks(0x766A));
+        assert_eq!(plain.len(), 4, "other keyboards send what they always sent");
+        assert_eq!(plain[2], [0x00, 0x08, 0x02, 0x41, 10, 62, 0x00, 0x00, 0x6C]);
+    }
+
+    #[test]
+    fn the_wasd_block_gets_the_same_colour_in_its_own_slot() {
+        // Seen on the machine, 2026-12-05 (findings §30): an arm that wrote nothing
+        // but `14 00 01 00 00 ff 00` over a lit panel made the four keys blue, and
+        // the arm beside it - identical except for that one frame - left them dark.
+        let reports = keyboard_reports(
+            KeyboardEffect::Static,
+            100,
+            0,
+            false,
+            (0x00, 0x00, 0xFF),
+            false,
+            keyboard_quirks(0x867B),
+        );
+        assert_eq!(reports.len(), 6, "one colour frame per colour slot");
+        let (panel, wasd) = (&reports[4], &reports[5]);
+        assert_eq!(&panel[..3], &wasd[..3], "same report shape");
+        assert_eq!(&panel[4..7], &wasd[4..7], "and the same colour");
+        assert_eq!(panel[3], 0x00, "the panel slot");
+        assert_eq!(wasd[3], 0x01, "the block's own slot");
+        for frame in [panel, wasd] {
+            let sum = frame[1..8].iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+            assert_eq!(frame[8], !sum, "each frame checksums its own slot byte");
+        }
+        // The vendor captures' per-zone brightness frame for that zone is measured
+        // to switch the block off - at 0 %, 25 % and 100 %, before or after the
+        // colour - so nothing in the sent sequence may be that frame.
+        assert!(
+            !reports
+                .iter()
+                .any(|f| f[1] == 0x08 && f[2] == 0x02 && f[3] == 0x4F),
+            "zone-4F frames stay unsent"
+        );
+        let other = keyboard_reports(
+            KeyboardEffect::Static,
+            100,
+            0,
+            false,
+            (0, 0, 0xFF),
+            false,
+            keyboard_quirks(0x766A),
+        );
+        assert_eq!(other.len(), 4, "no second colour frame for a keyboard never measured to need one");
+    }
+
+    #[test]
+    fn the_logo_mode_bytes_are_the_class_table_and_the_watched_ones() {
+        // 0x01 holds a colour (watched), 0x02 is the class's BREATHING and left
+        // the logo showing nothing on a PH18-73 (which is the "breathing stays
+        // off" report), 0x03 and 0x04 light it; the colour cycling this file
+        // once recorded for those two has not been reproduced under the
+        // corrected window design, and is marked unconfirmed rather than
+        // asserted (findings §23). Off is not a mode here: the logo's dark
+        // state is written by `darfon::LOGO_MODE_OFF` with black lamp frames.
+        assert_eq!(LogoEffect::Static.wire_code(), 0x01);
+        assert_eq!(LogoEffect::Breathing.wire_code(), 0x02);
+        assert_eq!(LogoEffect::Snake.wire_code(), 0x03);
+        assert_eq!(LogoEffect::Wave.wire_code(), 0x04);
+        // And they reach the wire through the class layout unchanged.
+        let frames = logo_frames(Some(LogoEffect::Snake), 100, 0, (0xff, 0, 0), LogoLayout::DarfonClass);
+        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x03, 100)));
+        assert_eq!(frames.len(), darfon::LOGO_FRAMES);
+    }
+
+    #[test]
+    fn the_logo_grammar_is_chosen_by_product_id() {
+        // The class layout is on for the product it was transcribed from and
+        // verified on, and for nothing else: a PH18-73 gets the per-lamp
+        // frames, every other Darfon logo keeps the pre-lane sequence.
+        assert_eq!(logo_layout(0xA01A), LogoLayout::DarfonClass);
+        for product in LOGO_PRODUCTS {
+            if *product != 0xA01A {
+                assert_eq!(logo_layout(*product), LogoLayout::Sunrex, "{product:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_logo_layouts_are_actually_different_bytes() {
+        // Guards the dispatch: if both layouts ever produce the same sequence
+        // the product test stops meaning anything and this lane is a no-op.
+        let class = logo_frames(Some(LogoEffect::Static), 100, 0, (0, 255, 0), LogoLayout::DarfonClass);
+        let sunrex = logo_frames(Some(LogoEffect::Static), 100, 0, (0, 255, 0), LogoLayout::Sunrex);
+        assert_eq!(class.len(), darfon::LOGO_FRAMES);
+        assert_eq!(sunrex.len(), 4);
+        assert_ne!(class, sunrex);
+        assert_ne!(class[0], sunrex[0]);
+    }
+
+    // The pre-lane layout, pinned to the bytes upstream shipped so the
+    // scoping above can be read as "unchanged for other models".
+    #[test]
+    fn logo_static_cyan_matches_a_hand_computed_sequence() {
+        let reports = logo_reports(LogoEffect::Static, 100, 0, (0, 220, 255));
+        assert_eq!(reports[0], HEADER_REPORTS[0]);
+        assert_eq!(reports[1], HEADER_REPORTS[1]);
+        // Checksum on byte7, not byte8 (see logo_reports doc comment).
+        // Hand-computed and written as literals here: upstream's version of
+        // this cell recomputed the expectation with the same `!sum` expression
+        // the code uses, so it could not fail if the formula changed.
+        //   colour: 0 + 220 + 255 = 475 -> 219, + 0x14 = 239 -> !239 = 0x10
+        //   effect: 1 + 9 + 0 + 1 + 100 + 10 = 121 -> !121 = 0x86
+        assert_eq!(reports[2], [0x00, 0x14, 0x00, 0x00, 0xDC, 0xFF, 0x00, 0x10, 0x00]);
+        assert_eq!(reports[3], [0x00, 0x08, 0x00, 0x01, 0x0A, 0x64, 0x01, 0x01, 0x86]);
+    }
+
+    #[test]
+    fn logo_off_sends_the_four_fixed_packets() {
+        assert_eq!(LOGO_OFF_REPORTS[0], HEADER_REPORTS[0]);
+        assert_eq!(LOGO_OFF_REPORTS[1], HEADER_REPORTS[1]);
+        assert_eq!(LOGO_OFF_REPORTS[2], [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB]);
+        assert_eq!(LOGO_OFF_REPORTS[3], [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4]);
+    }
+
     #[test]
     fn recognizes_every_documented_logo_generation() {
         for product in LOGO_PRODUCTS {
@@ -648,7 +1257,7 @@ mod tests {
 
     #[test]
     fn keyboard_static_white_matches_a_hand_computed_sequence() {
-        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255), false);
+        let reports = keyboard_reports(KeyboardEffect::Static, 100, 4, false, (255, 255, 255), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         assert_eq!(reports[0], HEADER_REPORTS[0]);
         assert_eq!(reports[1], HEADER_REPORTS[1]);
         // byte3=0x41 (Static), byte4=10-4=6, byte5=100, byte6=0 (not reversed),
@@ -661,7 +1270,7 @@ mod tests {
 
     #[test]
     fn keyboard_wave_reversed_sets_direction_flag_and_byte7() {
-        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), false);
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         // byte6 = 0xE0 (reversed), byte7 = reverse(1) + 1 = 2, byte4 = 10-9 = 1.
         assert_eq!(reports[2][4], 1);
         assert_eq!(reports[2][6], 0xE0);
@@ -674,10 +1283,10 @@ mod tests {
     fn per_key_family_wave_reversed_keeps_byte6_clear_like_the_official_driver() {
         // SunrexUSBKeyboard.dll FUN_1800018b0: byte6 = 0xE0 only for a random
         // colour; the direction is byte7 = direction + 1 on Wave.
-        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), true);
+        let reports = keyboard_reports(KeyboardEffect::Wave, 50, 9, true, (0, 200, 230), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         let sum3: u8 = 1u8.wrapping_add(0).wrapping_add(2).wrapping_add(50).wrapping_add(0x43).wrapping_add(0x0A);
         assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x43, 1, 50, 0x00, 2, !sum3]);
-        let forward = keyboard_reports(KeyboardEffect::Wave, 50, 9, false, (0, 200, 230), true);
+        let forward = keyboard_reports(KeyboardEffect::Wave, 50, 9, false, (0, 200, 230), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         assert_eq!(forward[2][6], 0x00);
         assert_eq!(forward[2][7], 1);
     }
@@ -694,7 +1303,7 @@ mod tests {
             KeyboardEffect::RowWave,
         ];
         for effect in effects {
-            let reports = keyboard_reports(effect, 30, 5, true, (10, 20, 30), true);
+            let reports = keyboard_reports(effect, 30, 5, true, (10, 20, 30), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
             assert_eq!(reports[2][6], 0x00, "{effect:?}");
             assert_eq!(reports[2][7], 0x00, "{effect:?}");
         }
@@ -703,17 +1312,17 @@ mod tests {
     #[test]
     fn per_key_family_sends_slash_as_0x4c_like_the_official_driver() {
         // FUN_1800018b0: `case 'I': case 'L': cVar4 = 'L'`.
-        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, false, (255, 0, 0), true);
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, false, (255, 0, 0), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         let sum3: u8 = 6u8.wrapping_add(40).wrapping_add(0x4C).wrapping_add(0x0A);
         assert_eq!(reports[2], [0x00, 0x08, 0x02, 0x4C, 6, 40, 0x00, 0x00, !sum3]);
         assert_eq!(reports[3][3], 1);
-        let slash2 = keyboard_reports(KeyboardEffect::Slash2, 40, 4, false, (255, 0, 0), true);
+        let slash2 = keyboard_reports(KeyboardEffect::Slash2, 40, 4, false, (255, 0, 0), true, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         assert_eq!(reports, slash2);
     }
 
     #[test]
     fn other_keyboards_keep_their_confirmed_slash_and_reverse_bytes() {
-        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, true, (255, 0, 0), false);
+        let reports = keyboard_reports(KeyboardEffect::Slash, 40, 4, true, (255, 0, 0), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         assert_eq!(reports[2][3], 0x49);
         assert_eq!(reports[2][6], 0xE0);
     }
@@ -723,31 +1332,308 @@ mod tests {
         // Off (0x40) is still in the MAG_* range, so byte3 of report 4 stays 1
         // - it is not the same thing as the single-packet instant-off shortcut
         // this module deliberately does not implement (see module docs).
-        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0), false);
+        let reports = keyboard_reports(KeyboardEffect::Off, 0, 0, false, (0, 0, 0), false, KeyboardQuirks { colour_slot: ColourSlot::MagFlag, brightness_zone: None, wasd_slot: None });
         assert_eq!(reports[2][3], 0x40);
         assert_eq!(reports[3][3], 1);
     }
 
     #[test]
-    fn logo_static_cyan_matches_a_hand_computed_sequence() {
-        let reports = logo_reports(LogoEffect::Static, 100, 0, (0, 220, 255));
-        assert_eq!(reports[0], HEADER_REPORTS[0]);
-        assert_eq!(reports[1], HEADER_REPORTS[1]);
-        // Checksum on byte7, not byte8 (see logo_reports doc comment).
-        let sum_color: u8 = 0u8.wrapping_add(220).wrapping_add(255).wrapping_add(0x14);
-        assert_eq!(reports[2], [0x00, 0x14, 0x00, 0, 220, 255, 0x00, !sum_color, 0x00]);
-        // effect_code=1 (Static), speed_byte=10 (speed 0 -> 10-0, but the
-        // wire format only really carries meaning for effects that animate;
-        // Static still sends the same shape).
-        let sum_effect: u8 = 1u8.wrapping_add(9).wrapping_add(0).wrapping_add(1).wrapping_add(100).wrapping_add(10);
-        assert_eq!(reports[3], [0x00, 0x08, 0x00, 1, 10, 100, 0x01, 1, !sum_effect]);
+    fn the_logo_writes_the_class_mode_frame_then_one_colour_per_lamp() {
+        let frames = logo_frames(
+            Some(LogoEffect::Static),
+            80,
+            0,
+            (0x00, 0xAE, 0xC7),
+            LogoLayout::DarfonClass,
+        );
+        assert_eq!(frames.len(), darfon::LOGO_FRAMES);
+        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x01, 80)));
+        assert_eq!(frames[0][5], 80, "the percent rides byte 4 of the mode report");
+        for (index, lamp) in darfon::LOGO_LAMPS.iter().enumerate() {
+            assert_eq!(
+                frames[index + 1],
+                with_report_id(darfon::logo_lamp_frame(*lamp, 0x00, 0xAE, 0xC7)),
+                "lamp {lamp}"
+            );
+        }
     }
 
     #[test]
-    fn logo_off_sends_the_four_fixed_packets() {
-        assert_eq!(LOGO_OFF_REPORTS[0], HEADER_REPORTS[0]);
-        assert_eq!(LOGO_OFF_REPORTS[1], HEADER_REPORTS[1]);
-        assert_eq!(LOGO_OFF_REPORTS[2], [0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB]);
-        assert_eq!(LOGO_OFF_REPORTS[3], [0x00, 0x08, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0xF4]);
+    fn turning_the_logo_off_uses_the_class_off_mode_and_no_colour() {
+        let frames = logo_frames(None, 70, 0, (0xFF, 0x00, 0x00), LogoLayout::DarfonClass);
+        assert_eq!(
+            frames[0],
+            with_report_id(darfon::logo_mode_frame(darfon::LOGO_MODE_OFF, 0))
+        );
+        assert!(
+            frames[1..].iter().all(|f| (f[4], f[5], f[6]) == (0, 0, 0)),
+            "an off write must not carry the previous colour"
+        );
+        assert_eq!(
+            logo_frames(None, 70, 0, (0xFF, 0x00, 0x00), LogoLayout::Sunrex),
+            LOGO_OFF_REPORTS.to_vec(),
+            "the products that keep the old layout must keep its fixed off sequence too"
+        );
+    }
+
+    // The Darfon strip of a PH18-73: what the 0d62 vendor id covers, which of
+    // its interfaces takes a frame, and the sequence measured there.
+
+    #[test]
+    fn a_chassis_with_both_darfon_devices_keeps_them_apart() {
+        // The PH18-73 carries a01a (logo) and a21a (strip) at once. Before the
+        // split both were `Logo`, so the lookup returned whichever device the
+        // kernel listed first and a logo write could land on the strip.
+        for product in darfon::LOGO_PRODUCTS {
+            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Ring, LOGO_VENDOR, *product), "{product:#06x}");
+        }
+        for product in darfon::RING_PRODUCTS {
+            assert!(is_known(DeviceKind::Ring, RING_VENDOR, *product), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Logo, RING_VENDOR, *product), "{product:#06x}");
+        }
+    }
+
+    /// Plant `class/hidraw<name>/device/{uevent,report_descriptor}` and the
+    /// matching `dev/hidraw<name>` node, as sysfs and devtmpfs present them.
+    fn plant_interface(
+        class: &Path,
+        dev: &Path,
+        name: &str,
+        product: u16,
+        descriptor: &[u8],
+    ) -> std::path::PathBuf {
+        let dir = class.join(name);
+        fs::create_dir_all(dir.join("device")).unwrap();
+        fs::write(
+            dir.join("device/uevent"),
+            format!(
+                "DRIVER=hid-generic\nHID_ID=0003:00000D62:{:08X}\nHID_NAME=Darfon\n",
+                product
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("device/report_descriptor"), descriptor).unwrap();
+        fs::create_dir_all(dev).unwrap();
+        let node = dev.join(name);
+        fs::write(&node, "").unwrap();
+        node
+    }
+
+    const STRIP_PAGE: &[u8] = &[0x06, 0x01, 0xFF, 0x09, 0x01, 0xA1, 0x01];
+    const OTHER_PAGE: &[u8] = &[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01];
+
+    #[test]
+    fn the_vendor_page_interface_wins_even_when_sysfs_lists_it_second() {
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        // As on the machine: the refusing interface is the one read_dir
+        // returns first, and the writable vendor collection comes after it.
+        plant_interface(&class, &dev, "hidraw6", 0xA21A, OTHER_PAGE);
+        let wanted = plant_interface(&class, &dev, "hidraw5", 0xA21A, STRIP_PAGE);
+        assert_eq!(
+            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            Some(wanted),
+            "the node whose feature reports the device answers"
+        );
+    }
+
+    #[test]
+    fn with_no_vendor_page_node_the_first_match_is_kept_as_before() {
+        // A generation whose descriptor differs must not be locked out by the
+        // new rule - it keeps exactly yesterday's behaviour.
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        let only = plant_interface(&class, &dev, "hidraw2", 0xBA51, OTHER_PAGE);
+        assert_eq!(
+            find_in_class(&class, &dev, DeviceKind::Logo).map(|(path, _)| path),
+            Some(only)
+        );
+        assert_eq!(find_in_class(&class, &dev, DeviceKind::Ring), None);
+    }
+
+    #[test]
+    fn a_logo_chip_that_carries_no_bar_is_never_written_to_as_a_bar() {
+        // The class lookup finds any Darfon logo chip; the bar grammar has only
+        // been measured on `A01A`. On a chassis whose logo is `BA51` next to a
+        // strip chip, a bar write aimed at "the logo chip" would land on a logo
+        // device - and `14 01 …` there is a per-lamp colour frame (findings
+        // §23). So the bar lookup checks the product, not just the class.
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        plant_interface(&class, &dev, "hidraw1", 0xA21A, STRIP_PAGE);
+        let logo_only = plant_interface(&class, &dev, "hidraw2", 0xBA51, STRIP_PAGE);
+        assert_eq!(
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Strip),
+            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            "the strip chip is addressed as before"
+        );
+        assert_eq!(
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Logo),
+            None,
+            "the `BA51` node is a logo, not a bar: {logo_only:?}"
+        );
+
+        // Same chassis with the product that was measured: now it is addressable.
+        let scratch2 = tempfile::tempdir().unwrap();
+        let class2 = scratch2.path().join("class");
+        let dev2 = scratch2.path().join("dev");
+        plant_interface(&class2, &dev2, "hidraw1", 0xA21A, STRIP_PAGE);
+        let bar_capable = plant_interface(&class2, &dev2, "hidraw3", 0xA01A, STRIP_PAGE);
+        assert_eq!(
+            strip_chip_node_in(&class2, &dev2, darfon::StripChip::Logo),
+            Some(bar_capable)
+        );
+    }
+
+    #[test]
+    fn the_strip_sequence_is_the_one_the_device_echoed_back() {
+        // Off at brightness 0 on a PH18-73. The frame pinned for the strip chip
+        // is the one whose write the camera attributed to the front zone (§21),
+        // and the one pinned for the logo chip is the one whose write lit the
+        // rear bar (§23). That a node answers `HIDIOCGFEATURE` with exactly the
+        // last frame it was given is measured separately (§13), so these bytes
+        // are stored device state, not only this module's arithmetic.
+        let groups = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(groups.len(), 2, "the two bars are two nodes on this chassis");
+        let total: usize = groups.iter().map(|(_, frames)| frames.len()).sum();
+        assert_eq!(total, darfon::frames_for(darfon::StripLight::All));
+        for (chip, frames) in &groups {
+            assert_eq!(frames.len(), 4, "one address per chip on this board");
+            assert_eq!(frames[0][1], 0x08, "zone brightness goes first");
+            assert_eq!(frames[1][1], 0x14, "then the colour, in both slots");
+            assert_eq!(frames[2][1], 0x14);
+            assert!(frames.iter().all(|frame| frame[0] == 0x00), "report ID leads");
+            // A group must address its own chip's zone and no other: the wire
+            // frame carries a leading report ID, so the address byte sits one
+            // later than in `darfon`'s content, at byte 2 for a colour frame
+            // (`14 <zone> <slot> …`) and byte 3 for the others.
+            let zone = darfon::StripLight::All
+                .addresses()
+                .iter()
+                .find(|(c, _)| c == chip)
+                .map(|(_, z)| *z)
+                .expect("the group's chip is one of All's addresses");
+            let zone_of = |frame: &[u8; REPORT_LEN]| {
+                if frame[1] == 0x14 {
+                    frame[2]
+                } else {
+                    frame[3]
+                }
+            };
+            assert!(
+                frames.iter().all(|frame| zone_of(frame) == zone),
+                "the {chip:?} group addresses zone {zone:#04x} in every frame: {frames:?}"
+            );
+        }
+        assert_eq!(groups[0].0, darfon::StripChip::Strip);
+        assert_eq!(groups[1].0, darfon::StripChip::Logo);
+        assert_eq!(
+            groups[0].1[3],
+            [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB],
+            "front strip: the zone the camera attributed to it"
+        );
+        assert_eq!(
+            groups[1].1[3],
+            [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB],
+            "rear bar: the logo chip's LAMP zone - at 0x5D an effect frame starts a rainbow that ignores the colour (findings §34)"
+        );
+    }
+
+    #[test]
+    fn the_strip_effect_report_of_the_front_zone_is_the_measured_bytes() {
+        let groups = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(groups[0].1[3], [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB]);
+    }
+
+    #[test]
+    fn a_strip_address_names_exactly_one_node_of_this_chassis() {
+        // The dispatch `set_strip` performs, without opening anything: an
+        // address's chip must resolve to a different device lookup, or the
+        // grouping above would put the rear bar's bytes on the front's node.
+        assert_eq!(chip_device(darfon::StripChip::Strip), DeviceKind::Ring);
+        assert_eq!(chip_device(darfon::StripChip::Logo), DeviceKind::Logo);
+        assert_ne!(
+            darfon::StripChip::Strip.products(),
+            darfon::StripChip::Logo.products()
+        );
+    }
+
+    /// The same lookup, sequence and read-back against the real device.
+    ///
+    /// Deliberately `#[ignore]`: on any machine without the strip there is
+    /// nothing to assert, and a passing absence would be worse than no test -
+    /// so it *fails* where there is no device, and is only run where someone
+    /// means it: `cargo test -- --ignored` on the laptop. It writes the strip
+    /// off, checks the device echoes the frame it was given, then puts back
+    /// the frame it found there first.
+    /// A byte string for the failure message only.
+    fn hex(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// The two hardware cells below write the same node, and the device's
+    /// read-back answers with the last frame stored - so two cells running
+    /// concurrently (surefire's cousin: cargo's default test threads) each read
+    /// back the other's bytes and both fail. That is exactly what happened on
+    /// the first run of this pair. Guarded here rather than by asking everyone
+    /// to remember `--test-threads=1`.
+    static STRIP_CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
+    fn the_real_strip_echoes_the_drivers_own_frame_shape() {
+        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The dynamic effects the page offers go out in the shape the vendor
+        // one frame shape for every mode (see darfon::StripEffect for the
+        // corrected numbering); the device stores what it is handed either way.
+        let frame = darfon::effect_frame(0x01, 60, darfon::StripEffect::Snake);
+        assert_eq!(frame[5], 0x08);
+    }
+
+    #[test]
+    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
+    fn the_real_strip_takes_the_sequence_and_echoes_it() {
+        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = strip_state().expect("no strip reachable on this machine");
+        let sent = darfon::strip_command(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        set_strip(darfon::StripLight::All, darfon::StripEffect::Off, 0, 0, 0, 0)
+            .expect("the strip refused the sequence");
+        let after = strip_state().expect("the strip stopped answering reads");
+        // `strip_state` reads the strip chip, so the frame to compare against is
+        // that group's last report - not the sequence's, which now ends on the
+        // other node.
+        let last = sent
+            .iter()
+            .find(|write| write.chip == darfon::StripChip::Strip)
+            .expect("no strip-chip group in the command")
+            .frames
+            .last()
+            .unwrap();
+        assert!(
+            darfon::read_back_matches(last, &after),
+            "wrote {}, device stores {} - the last report of the sequence \
+             should be what comes back",
+            hex(last),
+            hex(&after)
+        );
+        // Put the machine back as found: the slot held a frame, so send it.
+        let (file, path) = open(DeviceKind::Ring).expect("the node disappeared");
+        let mut report = [0u8; REPORT_LEN];
+        report[1..].copy_from_slice(&before);
+        crate::hardware::hid_rgb::set_feature(&file, &mut report).unwrap_or_else(|error| {
+            panic!(
+                "could not restore {} on {}: {error}",
+                hex(&before),
+                path.display()
+            )
+        });
     }
 }

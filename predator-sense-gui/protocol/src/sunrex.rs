@@ -104,6 +104,15 @@ pub fn descriptor_usage_page(descriptor: &[u8]) -> Option<u16> {
     None
 }
 
+/// A `05af:867b` keyboard exposes four HID interfaces whose descriptors open
+/// `06 89 ff` (usage page `0xFF89`), `06 00 ff` (`0xFF00`), `05 ff` (`0x00FF`)
+/// and `06 02 ff` (`0xFF02`); everything this module writes goes to the `0xFF02`
+/// one. The third-party controller that works on that chassis also sends colour
+/// and effect frames to `0xFF89` — measured through a camera on 2026-12-05, the
+/// `0xFF02` colour frame alone already repaints the whole board, and the extra
+/// `0xFF89` frames change nothing observable, so they are documented in
+/// `PH18-73-FINDINGS.md` §16 instead of being sent here.
+///
 /// Scales the 0-100 % the app uses to the driver's 0..=0x32.
 pub fn brightness_byte(brightness_pct: u8) -> u8 {
     ((u16::from(brightness_pct.min(100)) * u16::from(BRIGHTNESS_MAX)) / 100) as u8
@@ -198,6 +207,8 @@ pub fn send<E>(
 
 #[cfg(test)]
 mod tests {
+
+
     use super::*;
 
     #[test]

@@ -3550,4 +3550,6 @@ mod keyboard_tests {
 
 pub mod sunrex;
 
+pub mod darfon;
+
 pub mod ec_lighting;
