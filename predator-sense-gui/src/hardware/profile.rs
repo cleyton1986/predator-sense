@@ -3,7 +3,7 @@ use predator_sense_protocol::helper::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const PROFILE_STATE_FILE: &str = "/opt/predator-sense/current_profile";
@@ -46,31 +46,43 @@ static GPU_POWER_LIMIT_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// [`completion_target`] is built to act on. Without this the two combine
 /// into a redundant second apply of the mode the app is already applying,
 /// logged as though something outside the app had moved it.
-static APPLIES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static APPLIES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// True while any thread is part-way through a profile switch. Callers that
-/// reconcile the machine against what it displays must sit that out rather
-/// than race it.
-pub fn apply_in_flight() -> bool {
+/// Calibrations queued or running on the profile-switching worker.
+static CALIBRATIONS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+fn profile_switch_in_flight() -> bool {
     APPLIES_IN_FLIGHT.load(Ordering::Relaxed) > 0
 }
 
-/// Decrements on drop, so `set_profile`'s several early returns cannot leave
-/// the count stuck above zero and silence the reconciler for the rest of the
-/// session.
-struct ApplyGuard;
+/// True while a profile switch or calibration is queued or running.
+/// Automatic reconciliation must not act on intermediate firmware states.
+pub fn apply_in_flight() -> bool {
+    profile_switch_in_flight()
+        || CALIBRATIONS_IN_FLIGHT.load(Ordering::Relaxed) > 0
+}
+
+/// Releases the in-flight count on every exit path.
+struct ApplyGuard(&'static AtomicUsize);
 
 impl ApplyGuard {
     fn new() -> Self {
-        APPLIES_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-        Self
+        Self::for_counter(&APPLIES_IN_FLIGHT)
+    }
+
+    fn calibration() -> Self {
+        Self::for_counter(&CALIBRATIONS_IN_FLIGHT)
+    }
+
+    fn for_counter(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
     }
 }
 
 impl Drop for ApplyGuard {
     fn drop(&mut self) {
-        APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1004,7 +1016,8 @@ pub(crate) fn firmware_write_needed(
 /// applicable mapping" apart from "it has one and it could not be read".
 ///
 /// A measured calibration takes precedence. Without a calibration, the
-/// official firmware index mapping used for writes is also used for readback.
+/// official firmware mapping is used for readback only when it covers
+/// every application profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirmwareReading {
     Tier(PowerProfile),
@@ -1053,13 +1066,12 @@ fn firmware_reading_from(
     let Some(calibration) = calibration else {
         let supported = supported();
 
-        // Without any recognized supported index, there is no official
-        // mapping to reconcile against.
+        // Only treat uncalibrated firmware readback as authoritative when
+        // every app tier has a supported firmware index. A partial mapping
+        // can leave the firmware unchanged after a valid CPU-only switch.
         if !PowerProfile::ALL
             .into_iter()
-            .any(|profile| {
-                windows_static_index(profile, &supported).is_some()
-            })
+            .all(|profile| windows_static_index(profile, &supported).is_some())
         {
             return FirmwareReading::NotApplicable;
         }
@@ -1444,16 +1456,39 @@ fn request(
     profile: PowerProfile,
     write: ModeWrite,
 ) -> std::sync::mpsc::Receiver<Result<(), String>> {
-    static APPLIER: OnceLock<InOrder> = OnceLock::new();
-    let (tx, rx) = std::sync::mpsc::channel();
     let in_flight = ApplyGuard::new();
     *LAST_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+
+    enqueue(in_flight, move || apply_profile(profile, write))
+}
+
+/// Runs calibration on the same worker as profile switches, keeping
+/// reconciliation paused until probing and restoration have finished.
+pub fn request_calibration(
+) -> std::sync::mpsc::Receiver<
+    Result<crate::hardware::thermal_profile::Calibration, String>,
+> {
+    enqueue(
+        ApplyGuard::calibration(),
+        crate::hardware::thermal_profile::calibrate,
+    )
+}
+
+static APPLIER: OnceLock<InOrder> = OnceLock::new();
+
+fn enqueue<T: Send + 'static>(
+    in_flight: ApplyGuard,
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<T, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+
     APPLIER
         .get_or_init(|| InOrder::new("profile-apply"))
         .run(Box::new(move || {
-            let result = apply_profile(profile, write);
+            let result = job();
             finish(result, in_flight, &tx);
         }));
+
     rx
 }
 
@@ -1465,7 +1500,7 @@ static LAST_REQUESTED: Mutex<Option<PowerProfile>> = Mutex::new(None);
 /// caller that snapshots the mode to put it back later (the Turbo key), so it
 /// does not remember a mode a queued switch is about to replace.
 pub fn intended_profile() -> Option<PowerProfile> {
-    if apply_in_flight() {
+    if profile_switch_in_flight() {
         if let Some(asked) = *LAST_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) {
             return Some(asked);
         }
@@ -1477,10 +1512,10 @@ pub fn intended_profile() -> Option<PowerProfile> {
 /// delivered, so whoever wakes on the result already sees nothing in flight,
 /// and when no other switch is waiting, the GTK thread's mode check
 /// ([`on_switch_settled`]) runs at once instead of at its next tick.
-fn finish(
-    result: Result<(), String>,
+fn finish<T>(
+    result: Result<T, String>,
     in_flight: ApplyGuard,
-    tx: &std::sync::mpsc::Sender<Result<(), String>>,
+    tx: &std::sync::mpsc::Sender<Result<T, String>>,
 ) {
     drop(in_flight);
     if !apply_in_flight() {
@@ -1884,15 +1919,48 @@ mod tests {
 
     #[test]
     fn uncalibrated_readback_rejects_unsupported_indices() {
-        for index in [Some(2), Some(5), Some(255), None] {
+        for index in [Some(2), Some(3), Some(7), Some(255), None] {
             assert_eq!(
                 firmware_reading_from(
                     index,
                     Some(PowerProfile::Balanced),
                     None,
-                    || vec![0, 1, 4],
+                    || vec![0, 1, 4, 5, 6],
                 ),
                 FirmwareReading::Unreadable,
+            );
+        }
+    }
+
+    #[test]
+    fn uncalibrated_partial_masks_preserve_cpu_only_profiles() {
+        for (supported, cpu) in [
+            (vec![0, 1, 4], PowerProfile::Turbo),
+            (vec![0, 1, 4, 5], PowerProfile::Eco),
+        ] {
+            let firmware = firmware_reading_from(
+                Some(1),
+                Some(cpu),
+                None,
+                || supported,
+            );
+
+            assert_eq!(firmware, FirmwareReading::NotApplicable);
+            assert_eq!(reconcile(firmware, Some(cpu)), Some(cpu));
+        }
+    }
+
+    #[test]
+    fn uncalibrated_partial_mapping_is_not_authoritative() {
+        for cpu in [None, Some(PowerProfile::Balanced)] {
+            assert_eq!(
+                firmware_reading_from(
+                    Some(4),
+                    cpu,
+                    None,
+                    || vec![0, 1, 4],
+                ),
+                FirmwareReading::NotApplicable,
             );
         }
     }
@@ -2100,6 +2168,85 @@ mod tests {
         }
         assert!(!apply_in_flight());
     }
+
+    #[test]
+    fn calibration_serializes_with_profile_switches_and_pauses_reconciliation() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _turn = IN_FLIGHT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(5);
+
+        let (switch_started_tx, switch_started_rx) = mpsc::channel();
+        let (switch_release_tx, switch_release_rx) = mpsc::channel();
+
+        let previous = enqueue(ApplyGuard::new(), move || {
+            switch_started_tx.send(()).unwrap();
+            switch_release_rx.recv().unwrap();
+            Ok(())
+        });
+
+        switch_started_rx.recv_timeout(timeout).unwrap();
+
+        let (probe_started_tx, probe_started_rx) = mpsc::channel();
+        let (probe_release_tx, probe_release_rx) = mpsc::channel();
+
+        let calibration = enqueue(ApplyGuard::calibration(), move || {
+            probe_started_tx.send(()).unwrap();
+            probe_release_rx.recv().unwrap();
+            Err::<(), String>("measurement failed".into())
+        });
+
+        assert!(apply_in_flight());
+
+        assert!(matches!(
+            probe_started_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        switch_release_tx.send(()).unwrap();
+
+        assert_eq!(
+            previous.recv_timeout(timeout).unwrap(),
+            Ok(())
+        );
+
+        probe_started_rx.recv_timeout(timeout).unwrap();
+
+        // Calibration alone must pause reconciliation without being
+        // mistaken for a requested profile switch.
+        assert!(apply_in_flight());
+        assert!(!profile_switch_in_flight());
+
+        let (next_started_tx, next_started_rx) = mpsc::channel();
+
+        let next = enqueue(ApplyGuard::new(), move || {
+            next_started_tx.send(()).unwrap();
+            Ok(())
+        });
+
+        assert!(matches!(
+            next_started_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        probe_release_tx.send(()).unwrap();
+
+        assert_eq!(
+            calibration.recv_timeout(timeout).unwrap(),
+            Err("measurement failed".into())
+        );
+
+        next_started_rx.recv_timeout(timeout).unwrap();
+
+        assert_eq!(
+            next.recv_timeout(timeout).unwrap(),
+            Ok(())
+        );
+
+        assert!(!apply_in_flight());
+        assert!(!profile_switch_in_flight());
+}
 
     #[test]
     fn a_cpufreq_reading_serves_callers_for_a_moment_only() {
