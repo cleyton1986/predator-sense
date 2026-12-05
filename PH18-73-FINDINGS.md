@@ -1781,11 +1781,50 @@ those bytes as *effects* is now in doubt: if byte 3 is a zone, the sweep armed z
 Any future effect work on this chassis has to decide that question per code, not reuse
 the effect table.
 
-**Four arms, on the machine, with the owner's eye as the sensor** (`wasd-arms.sh`, 9 s
-each, cleared between): A static control; B static + the `0x42` arm frame the animation
-path sends; C B + zone-42 brightness and `14 42 00` colour; D static + the vendor
-zone-effect family at zone `42` with mode `0` (steady). Results go below as soon as the
-pass is judged; the code change follows whichever arm lights those four keys.
+**The arms, and what they answered** (`wasd-blue-arms.sh`: the board held **white** in
+every arm and every candidate colour written **blue**, so the only possible signal was
+four keys changing colour; six arms of 16 s, twice, the owner's eye as the sensor).
+
+- **A** - the app's Static path: WASD dark.
+- **B, C, D** - zone `0x42` armed with the Breathing byte (`08 02 42 06 …`), with the
+  vendor's brightness frame (`08 02 42 0A …`), and with the zone-effect family at mode 0
+  (`08 02 42 05 … 00 01`), each with a blue `14 42 00 …`: **WASD stayed dark**, and the
+  panel visibly recoloured in those arms. So byte 2 of a colour frame is not a zone
+  selector on this device - the byte that matters is the **slot**.
+- **E - `14 00 01 00 00 ff 00`, nothing else: WASD BLUE.** **F** - the stopgap's zone-`4F`
+  recipe with slot 01: dark. Re-run as Y1/Y2/Y3: **blue, off, blue**. The block is
+  **colour slot `0x01`**, and the app has been writing only slot `0x00`.
+- `wasd-bright.sh` and `wasd-bright2.sh`: **any** `08 02 4F 0A <percent>` frame - at 0 %,
+  25 % and 100 %, written before or after the colour - left the block **off**. The vendor's
+  per-zone brightness frame for that zone is not a brightness control here; the stopgap
+  recipe lit the block through its colour frame and nothing else.
+- `off-probe2.sh`: with both colour slots written and the colour left white, the app's
+  `Off` frames (zone `01` percent at 0) darkened **panel and WASD together**, and the
+  static arm brought WASD back blue. So the panel's zone-`01` brightness frame governs the
+  block too, and `Off` needs no extra frame.
+
+**Shipped in `f3970bc`.** `keyboard_reports` now writes the chosen colour **twice** for
+`05af:867b` - slot `0x00` (panel) and slot `0x01` (block), each with its own checksum over
+the byte that differs - and adds nothing else. Cells: the new
+`the_wasd_block_gets_the_same_colour_in_its_own_slot` pins the frame count (6 against the
+4 an unmeasured keyboard still sends), the shared RGB, the two slot bytes, both checksums,
+and that **no** `4F` frame appears in the sequence; it is killed by setting `wasd_slot`
+back to `None`, and the restore after that mutation was verified byte-identical. Gates:
+protocol 131/0, GUI 1253 passed / 1 failed (the pre-existing mockup-width cell),
+installer 157/0, ignored hardware cell 2/2, release rc=0.
+
+**§16 restored, with the lesson kept.** Earlier today this section withdrew the reading
+of byte 3 as `0x00` = panel / `0x01` = WASD, because camera runs found no region for slot
+`0x01`. That withdrawal was the error: the camera resolves the panel (29,128 px lit) and
+cannot resolve four keys inside it, so its null measured the instrument, not the device.
+The claim stands on the owner's on/off/on observation instead. Rule for the fleet: check
+the subject's size against the instrument's resolution **before** publishing a negative
+from it - and when a person can see the subject, they are the instrument.
+
+The one-byte Static/Breathing differential captured from the app (`08 02 41 …` against
+`08 02 42 …`) stays recorded: it is real traffic, and it explained why animations reached
+those keys while static did not - the block is armed by a different path than the panel -
+but it was **not** the addressing fix, and arms B-D are what proved that.
 
 **Instrument caveat, applied to this section.** The scene changed between the 29,128 px
 measurement (18:1x) and a variance run at 18:4x: the same write then reported 669 lit px
