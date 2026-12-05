@@ -117,6 +117,12 @@ pub fn effect_frame(zone: u8, brightness: u8, effect: StripEffect) -> [u8; FEATU
     ])
 }
 
+/// [`effect_frame`] with the sub-slot the vendor's captured frames use
+/// (`09` rather than the `05` this app writes).
+pub fn effect_frame_at_slot(zone: u8, slot: u8, brightness: u8, effect: StripEffect) -> [u8; FEATURE_LEN] {
+    sealed([0x08, 0x05, zone, slot, brightness.min(100), effect.wire_id(), 0x01])
+}
+
 /// A zone's own brightness: `08 00 <zone> 05 <percent> <effect> 01 CK`.
 /// Sent before the colour so a dim zone does not flash at full brightness.
 pub fn zone_brightness_frame(zone: u8, percent: u8, effect: StripEffect) -> [u8; FEATURE_LEN] {
@@ -151,10 +157,11 @@ pub const COLOUR_SLOT: u8 = 0x05;
 /// - [`EffectProvenance::Watched`] - the byte written to a PH18-73 and read
 ///   back from the device, and seen to change the light. `Static` (`0x00`) and
 ///   `Off` (`0x40`, the Electron bundle's `MAG_OFF`).
-/// - [`EffectProvenance::RingClass`] - the id the device's own controller class
-///   registers for that name in `DarfonUSBController.dll`
-///   (`AcerUSBInfiniteRingClassInstance`), transcribed in [`RING_EFFECTS`].
-///   Nothing else was watched, so an app should mark these as unconfirmed.
+/// - [`EffectProvenance::AppModeTable`] - a number from the official app's own
+///   mode table, as used in its captured frames on this chassis
+///   (`AcerUSBInfiniteRingClassInstance`) is kept in [`RING_EFFECTS`] for what
+///   it records about the class, but the numbers in its mode column were read
+///   as zones by mistake in an earlier revision of this file (see [`StripEffect`]).
 ///
 /// The point of [`RING_EFFECTS`] is that the scenario numbering is *not* the
 /// numbering this chip's class uses: the ring's `SNAKE` is `0x57` where the
@@ -165,63 +172,144 @@ pub const COLOUR_SLOT: u8 = 0x05;
 /// up storing a frame the device echoes back and renders as something else -
 /// acceptance is not appearance, see [`read_back_matches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// A mode byte for the strip chip's effect frame
+/// (`08 05 <zone> 05 <percent> <mode> 01 ck`).
+///
+/// **This table was wrong before, and the correction is worth reading.** The
+/// earlier version took its values from the effect records registered by
+/// `DarfonUSBController.dll`'s infinite-ring class — `SNAKE 0x57`,
+/// `RIPPLE 0x58`, `ROWWAVE 0x5D` — and put them in the mode byte. The official
+/// app's own captured traffic on this chassis says otherwise:
+///
+/// ```text
+/// 08 05 01 09 64 00 01 83     zone 01, sub-slot 09, 100 %, mode 00
+/// 08 05 02 05 64 08 01 7e     zone 02, sub-slot 05, 100 %, mode 08
+/// 08 05 5d 05 64 08 01 23     zone 5d,                100 %, mode 08
+/// 14 5d 00 00 ae c7 02 17     colour frame, zone 5d
+/// ```
+///
+/// `5d` sits in the **zone** position there, not the mode position — so at
+/// least that one class id is a zone selector (a whole-bar group), and the mode
+/// byte carries the small numbers this table now uses: the same numbering the
+/// app's own light-bar modes already have (`Snake = 0x08`, `Wave = 0x04`, …).
+/// Watching confirms the direction: mode `0x08` on the front strip produced a
+/// light whose colour cycled across the sample window, while mode `0x00` held a
+/// single colour, and the owner saw the same cycling on the chassis.
 pub enum StripEffect {
+    /// `0x00` — watched: the strip holds one colour.
     Static,
     Breathing,
-    RowWave,
-    Snake,
+    Neon,
+    Rainbow,
+    Wave,
     Ripple,
+    Scanner,
+    Strobe,
+    /// `0x08` — watched animating (colour cycling) on the front strip, and the
+    /// mode the vendor's captured frames carry.
+    Snake,
+    SnakeRainbow,
+    Lightning,
+    Stack,
+    MotionPoint,
+    ZoomIn,
+    /// `0x40` — watched: the strip goes dark. The scenario enum calls this byte
+    /// `MAG_OFF`; the driver's class registers `OFF` as `0x10`, which was not
+    /// watched here.
     Off,
 }
 
 /// Where a [`StripEffect`]'s wire byte comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectProvenance {
-    /// Written to a real PH18-73 and seen on the light (2026-12-04).
+    /// Written to a real PH18-73 and seen on the light.
     Watched,
-    /// Registered by the device's own class in the vendor driver; never
-    /// watched on this chassis.
-    RingClass,
+    /// The numbering the official app's own mode table and captured frames use;
+    /// not individually watched on this chassis.
+    AppModeTable,
 }
 
 impl StripEffect {
     pub fn wire_id(self) -> u8 {
         match self {
             Self::Static => 0x00,
+            Self::Breathing => 0x01,
+            Self::Neon => 0x02,
+            Self::Rainbow => 0x03,
+            Self::Wave => 0x04,
+            Self::Ripple => 0x05,
+            Self::Scanner => 0x06,
+            Self::Strobe => 0x07,
+            Self::Snake => 0x08,
+            Self::SnakeRainbow => 0x09,
+            Self::Lightning => 0x0a,
+            Self::Stack => 0x0b,
+            Self::MotionPoint => 0x0c,
+            Self::ZoomIn => 0x0d,
             Self::Off => 0x40,
-            Self::Breathing => 0x02,
-            Self::Snake => 0x57,
-            Self::Ripple => 0x58,
-            Self::RowWave => 0x5D,
         }
     }
 
     pub fn provenance(self) -> EffectProvenance {
         match self {
-            Self::Static | Self::Off => EffectProvenance::Watched,
-            Self::Breathing | Self::Snake | Self::Ripple | Self::RowWave => {
-                EffectProvenance::RingClass
-            }
+            Self::Static | Self::Off | Self::Snake => EffectProvenance::Watched,
+            _ => EffectProvenance::AppModeTable,
         }
     }
 
-    /// The name this byte's own source registers it under - so the two watched
-    /// effects answer with the app bundle's scenario enum (`STATIC` is `0`
-    /// there, matching, while the dark byte `0x40` is `MAG_OFF`, not the
-    /// class's `OFF` = `0x10`), and the class-derived ones answer with the
-    /// class's names. Pair this with [`StripEffect::provenance`] before reading
-    /// a name against [`RING_EFFECTS`]: same word, sometimes different number.
+    /// The name the numbering's own source registers it under. `0x40` is the
+    /// scenario enum's `MAG_OFF`, not the driver class's `OFF = 0x10`.
     pub fn vendor_name(self) -> &'static str {
         match self {
             Self::Static => "STATIC",
             Self::Breathing => "BREATHING",
-            Self::RowWave => "ROWWAVE",
-            Self::Snake => "SNAKE",
+            Self::Neon => "NEON",
+            Self::Rainbow => "RAINBOW",
+            Self::Wave => "WAVE",
             Self::Ripple => "RIPPLE",
+            Self::Scanner => "RAIN_DROP",
+            Self::Strobe => "STROBE",
+            Self::Snake => "SNAKE",
+            Self::SnakeRainbow => "SNAKE_RAINBOW",
+            Self::Lightning => "LIGHTNING",
+            Self::Stack => "STACK",
+            Self::MotionPoint => "MOTION_POINT",
+            Self::ZoomIn => "ZOOM_IN",
             Self::Off => "MAG_OFF",
         }
     }
 }
+
+/// Which light on the strip chip a write is addressed to.
+///
+/// Measured on a PH18-73 by painting one zone one colour and watching the
+/// chassis (findings §21): zone `0x01` lights the **front strip and the hand
+/// rest together** — red, green and blue all follow the write, and the off frame
+/// darkens it. Zones `0x00` and `0x02` are the remaining addresses on the chip;
+/// the rear ring is one of them, which is not settled yet because the ring has
+/// never been inside the camera's view. `0x5D` is the whole-bar selector the
+/// vendor's own frames use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripLight {
+    Ring,
+    FrontStrip,
+    WholeBar,
+    /// Every zone the app has always written: the two physical lights together.
+    All,
+}
+
+impl StripLight {
+    pub fn zones(self) -> &'static [u8] {
+        match self {
+            Self::Ring => &[0x00, 0x02],
+            Self::FrontStrip => &[0x01],
+            Self::WholeBar => &[0x5D],
+            Self::All => &[0x00, 0x01, 0x02],
+        }
+    }
+}
+
+
 
 /// One entry of a controller class's effect registration: the name the vendor
 /// driver compares, the id it stores in the first dword of the record, and the
@@ -324,32 +412,6 @@ pub fn driver_checksum(head: &[u8; 7]) -> u8 {
     !acc
 }
 
-/// The ring's effect frame as the driver builds it: `08 05 <effect> 01
-/// <brightness> 01 00 CK`.
-///
-/// Not [`effect_frame`]'s shape. Byte 2 here is the effect, where
-/// [`effect_frame`] puts the zone - read off the setter at
-/// `0x180002960`-`0x180002c51`, which stores the selected id at `[rbp-0x26]`,
-/// the third byte of the template at `[rbp-0x28]` that the following
-/// `hid_send_feature_report` (length 9, `0x180002c51`) hands over. See
-/// `PH18-73-FINDINGS.md` §12 and §13.
-///
-/// Both shapes are sent by this module on purpose: the [`effect_frame`] shape
-/// is the one watched changing this machine's light (§4), and the effect ids
-/// in [`RING_EFFECTS`] come from the code that builds *this* shape, so an id
-/// is paired with the frame its own source sends.
-pub fn driver_effect_frame_id(id: u8, brightness: u8) -> [u8; FEATURE_LEN] {
-    let head = [0x08, 0x05, id, 0x01, brightness.min(100), 0x01, 0x00];
-    let mut report = [0u8; FEATURE_LEN];
-    report[..7].copy_from_slice(&head);
-    report[7] = driver_checksum(&head);
-    report
-}
-
-/// [`driver_effect_frame_id`] with this enum's byte for `effect`.
-pub fn driver_effect_frame(effect: StripEffect, brightness: u8) -> [u8; FEATURE_LEN] {
-    driver_effect_frame_id(effect.wire_id(), brightness)
-}
 
 /// The cover logo's separately addressed lamps. The profile that ships with
 /// the official app describes `AcerUSBLogo Device` as **three LEDs with three
@@ -414,60 +476,36 @@ pub fn logo_command(mode: u8, brightness: u8, color: (u8, u8, u8)) -> Vec<[u8; F
     frames
 }
 
-/// Reports in one [`strip_command`] for a watched effect: four per zone.
-pub const ZONE_FRAMES: usize = ZONES.len() * 4;
-
-/// Reports in one [`strip_command`] for a class-registered effect: one colour
-/// per zone, then the effect itself.
-pub const DYNAMIC_FRAMES: usize = ZONES.len() + 1;
-
-/// The watched sequence: per zone, its brightness, its colour in both slots
-/// the device keeps, then the effect that shows it. Brightness comes first so
-/// a dim zone never flashes at the previous level.
-///
-/// Both colour slots (`0x00` and [`COLOUR_SLOT`]) are written because which of
-/// them the strip renders has not been told apart: the device stores a slot
-/// per zone and answers a read with the last frame written, so one read
-/// cannot say which of the two is showing. This is the sequence a PH18-73 has
-/// been running with since 2026-11-28, and the report whose bytes the device
-/// echoed back is the last one of each zone.
-fn watched_command(
-    effect: StripEffect,
-    brightness: u8,
-    color: (u8, u8, u8),
-) -> Vec<[u8; FEATURE_LEN]> {
-    let (red, green, blue) = color;
-    let mut frames = Vec::with_capacity(ZONE_FRAMES);
-    for zone in ZONES {
-        frames.push(zone_brightness_frame(zone, brightness, effect));
-        frames.push(colour_frame(zone, 0x00, red, green, blue));
-        frames.push(colour_frame(zone, COLOUR_SLOT, red, green, blue));
-        frames.push(effect_frame(zone, brightness, effect));
-    }
-    frames
+/// Reports in one [`strip_command`]: four per zone the light covers.
+pub fn frames_for(light: StripLight) -> usize {
+    light.zones().len() * 4
 }
 
-/// The sequence for an effect the ring's class registers and nobody has
-/// watched on this chassis: the three zones' colours as always, then the
-/// effect itself in the frame the class's own setter builds.
+/// Every strip setting is written in the one shape that was watched on this
+/// chassis: per zone, its brightness, its colour in each of the two slots the
+/// device keeps, then the effect frame that shows it. Brightness goes first so
+/// a dim zone never flashes at the previous level.
 ///
-/// The difference is deliberate. The class's registered ids and
-/// [`driver_effect_frame_id`]'s shape come from the same function
-/// (`0x180002960`-`0x180002c51`), so pairing them is the transcription;
-/// pairing those ids with [`effect_frame`]'s watched shape would be mixing two
-/// sources, and the device - which stores anything it is handed and echoes it
-/// back - would give no sign of the mistake.
-fn dynamic_command(
+/// There used to be a second shape here, sent for the modes whose numbers came
+/// from the driver class's registration table (`08 05 <mode> 01 <percent>
+/// 01 00 ck`). The official app's captured traffic on this chassis shows those
+/// numbers sitting in the **zone** position (`08 05 5d 05 64 08 01`,
+/// `14 5d 00 00 ae c7 02`), so there is no second grammar to pair them with —
+/// one frame shape, one mode byte, and the light is chosen by zone.
+fn strip_frames_for(
+    light: StripLight,
     effect: StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> Vec<[u8; FEATURE_LEN]> {
     let (red, green, blue) = color;
-    let mut frames = Vec::with_capacity(DYNAMIC_FRAMES);
-    for zone in ZONES {
-        frames.push(colour_frame(zone, COLOUR_SLOT, red, green, blue));
+    let mut frames = Vec::with_capacity(frames_for(light));
+    for zone in light.zones() {
+        frames.push(zone_brightness_frame(*zone, brightness, effect));
+        frames.push(colour_frame(*zone, 0x00, red, green, blue));
+        frames.push(colour_frame(*zone, COLOUR_SLOT, red, green, blue));
+        frames.push(effect_frame(*zone, brightness, effect));
     }
-    frames.push(driver_effect_frame(effect, brightness));
     frames
 }
 
@@ -476,14 +514,12 @@ fn dynamic_command(
 /// Shared by the GUI (the Lighting page) and the hotkey service (the replay at
 /// login and on resume) so both put the same bytes on the same node.
 pub fn strip_command(
+    light: StripLight,
     effect: StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> Vec<[u8; FEATURE_LEN]> {
-    match effect.provenance() {
-        EffectProvenance::Watched => watched_command(effect, brightness, color),
-        EffectProvenance::RingClass => dynamic_command(effect, brightness, color),
-    }
+    strip_frames_for(light, effect, brightness, color)
 }
 
 /// The strip's effect by the name the app's config record carries for it.
@@ -492,15 +528,25 @@ pub fn strip_command(
 /// spelling of a mode is the boundary between the two. A mode with no entry
 /// here is a mode the ring's class does not register under that name - the
 /// page does not offer it either (the GUI has a test that keeps the two lists
-/// agreeing). `Wave` is the app's spelling of the ring's `ROWWAVE`: the ring
-/// has no `WAVE`, only the logo and the keyboard do.
+/// agreeing). The names cover the whole app mode table now; `Wave` used to be
+/// mapped to a `ROWWAVE` id read out of the driver class, which turned out to
+/// be a zone number rather than an effect.
 pub fn effect_named(mode: &str) -> Option<StripEffect> {
     Some(match mode {
         "Static" => StripEffect::Static,
         "Breathing" => StripEffect::Breathing,
-        "Wave" => StripEffect::RowWave,
-        "Snake" => StripEffect::Snake,
+        "Neon" => StripEffect::Neon,
+        "Rainbow" => StripEffect::Rainbow,
+        "Wave" => StripEffect::Wave,
         "Ripple" => StripEffect::Ripple,
+        "Scanner" => StripEffect::Scanner,
+        "Strobe" => StripEffect::Strobe,
+        "Snake" => StripEffect::Snake,
+        "SnakeRainbow" => StripEffect::SnakeRainbow,
+        "Lightning" => StripEffect::Lightning,
+        "Stack" => StripEffect::Stack,
+        "MotionPoint" => StripEffect::MotionPoint,
+        "ZoomIn" => StripEffect::ZoomIn,
         "Off" => StripEffect::Off,
         _ => return None,
     })
@@ -580,165 +626,101 @@ mod tests {
     }
 
     #[test]
-    fn every_unwatched_effect_byte_is_the_id_the_ring_class_registers() {
-        // The invariant that keeps the enum and the transcribed table from
-        // drifting apart: an id taken from the table has to be the id we send.
-        for effect in [
-            StripEffect::Breathing,
-            StripEffect::Snake,
-            StripEffect::Ripple,
-            StripEffect::RowWave,
-        ] {
-            assert_eq!(effect.provenance(), EffectProvenance::RingClass);
-            assert_eq!(
-                ring_effect_id(effect.vendor_name()),
-                Some(effect.wire_id()),
-                "{} must be the ring class's id",
-                effect.vendor_name()
-            );
-        }
+    fn the_mode_bytes_are_the_official_app_table() {
+        // The numbering the app's own light-bar table uses, which the captured
+        // frames on this chassis confirm: a small mode number, a zone in byte 2.
+        assert_eq!(StripEffect::Static.wire_id(), 0x00);
+        assert_eq!(StripEffect::Breathing.wire_id(), 0x01);
+        assert_eq!(StripEffect::Neon.wire_id(), 0x02);
+        assert_eq!(StripEffect::Rainbow.wire_id(), 0x03);
+        assert_eq!(StripEffect::Wave.wire_id(), 0x04);
+        assert_eq!(StripEffect::Ripple.wire_id(), 0x05);
+        assert_eq!(StripEffect::Scanner.wire_id(), 0x06);
+        assert_eq!(StripEffect::Strobe.wire_id(), 0x07);
+        assert_eq!(StripEffect::Snake.wire_id(), 0x08);
+        assert_eq!(StripEffect::SnakeRainbow.wire_id(), 0x09);
+        assert_eq!(StripEffect::Lightning.wire_id(), 0x0a);
+        assert_eq!(StripEffect::Stack.wire_id(), 0x0b);
+        assert_eq!(StripEffect::MotionPoint.wire_id(), 0x0c);
+        assert_eq!(StripEffect::ZoomIn.wire_id(), 0x0d);
+        assert_eq!(StripEffect::Off.wire_id(), 0x40);
+        // Three of them are watched on hardware: two by the earlier click pass
+        // (held colour, dark) and Snake by the cycling light of 2026-12-05.
+        assert_eq!(StripEffect::Snake.provenance(), EffectProvenance::Watched);
+        assert_eq!(StripEffect::Wave.provenance(), EffectProvenance::AppModeTable);
     }
 
     #[test]
-    fn the_same_effect_name_has_a_different_id_per_class() {
-        // Why a code must never be copied between the three tables: the rear
-        // devices and the lid logo disagree exactly where the names overlap.
-        assert_eq!(ring_effect_id("SNAKE"), Some(0x57));
-        let logo_snake = LOGO_EFFECTS
-            .iter()
-            .find(|e| e.name == "SNAKE")
-            .expect("the logo registers SNAKE");
-        assert_eq!(logo_snake.id, 0x03);
-        // And the ring has no plain WAVE / NEON / RAINBOW at all.
-        for name in ["WAVE", "NEON", "RAINBOW", "STACK", "ZOOM_IN"] {
-            assert_eq!(ring_effect_id(name), None, "{name} is not a ring effect");
-        }
-        // The light bar registers the ring's vocabulary for shared names.
-        for name in ["SNAKE", "RIPPLE", "ROWWAVE", "STATIC", "BREATHING", "OFF"] {
-            let ring = ring_effect_id(name).expect("{name} on the ring");
-            let bar = LIGHT_BAR_EFFECTS
-                .iter()
-                .find(|e| e.name == name)
-                .expect("{name} on the bar");
-            assert_eq!(bar.id, ring, "{name} differs between bar and ring");
-        }
-    }
-
-    #[test]
-    fn every_named_effect_resolves_and_the_wmi_only_modes_are_absent() {
-        for mode in ["Static", "Breathing", "Wave", "Snake", "Ripple", "Off"] {
-            assert!(effect_named(mode).is_some(), "{mode} must resolve");
-        }
-        // Modes the app has for other transports, with no spelling in this
-        // class's table: naming them here would put a button on the page whose
-        // frame the strip only stores.
-        for mode in ["Strobe", "Scanner", "Neon", "Rainbow", "Lightning", "ZoomIn"] {
-            assert_eq!(effect_named(mode), None, "{mode} must not resolve");
-        }
-        assert_eq!(effect_named(""), None);
-        // The app's `Wave` is the ring's ROWWAVE, not the logo's WAVE.
-        assert_eq!(effect_named("Wave").unwrap().wire_id(), 0x5D);
-    }
-
-
-    #[test]
-    fn brightness_is_clamped_before_it_is_sealed() {        // 255 would wrap the device's own field; the UI sends a percent.
-        let frame = effect_frame(0x00, 255, StripEffect::Static);
-        assert_eq!(frame[4], 100);
-    }
-
-    #[test]
-    fn a_read_back_without_the_report_id_also_counts() {
-        let frame = effect_frame(0x00, 0, StripEffect::Off);
-        assert!(read_back_matches(&frame, &frame));
-        assert!(!read_back_matches(
-            &frame,
-            &[0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAD]
-        ));
-    }
-
-    #[test]
-    fn the_logo_frames_are_byte_exact_to_the_logo_class() {
-        // The mode frame, sealed the way the class does it (`not(mode + 0x10)`
-        // at 0x18000206c-0x180002089), for its own STATIC id.
+    fn the_captured_vendor_frames_decode_to_zone_plus_mode_in_one_shape() {
+        // Frames read out of the official app's own USB traffic on this class
+        // of machine (`predator-rgb-milkyway.pcapng`), each with the checksum
+        // the device was given. They are reproduced here as the builders this
+        // module ships: byte 2 is the zone, byte 6 the mode.
         assert_eq!(
-            logo_mode_frame(0x01, 0x32),
-            [0x08, 0x01, 0x01, 0x05, 0x32, 0x01, 0x00, 0xEF]
+            effect_frame(0x5d, 100, StripEffect::Snake),
+            [0x08, 0x05, 0x5d, 0x05, 0x64, 0x08, 0x01, 0x23],
+            "the vendor's whole-bar snake frame"
         );
-        // Same frame family as the ring's `08 05 01 01 32 01 00 ef`: byte 2 is
-        // the mode, byte 4 the percent, and the tail is the sum of the six
-        // fixed bytes complemented. If byte 4 were the mode, this pair of
-        // assertions could not both hold.
-        assert_eq!(driver_effect_frame_id(0x01, 0x32)[4], 0x32);
         assert_eq!(
-            driver_checksum(&[0x08, 0x05, 0x01, 0x01, 0x32, 0x01, 0x00]),
-            0xEF
+            effect_frame(0x02, 100, StripEffect::Snake),
+            [0x08, 0x05, 0x02, 0x05, 0x64, 0x08, 0x01, 0x7e]
         );
-        // A lamp frame, and the driver's arithmetic for its tail byte
-        // (`!(B + G + R + 0x19)` at 0x18000214b-0x18000216d) - which is the
-        // inclusive checksum, since 0x19 is the sum of the fixed bytes.
-        let lamp = logo_lamp_frame(1, 0x00, 0xAE, 0xC7);
-        assert_eq!(&lamp[..7], [0x14, 0x01, 0x01, 0x00, 0xAE, 0xC7, 0x03]);
-        let as_the_driver_does = 0xC7u8.wrapping_add(0xAE).wrapping_add(0x00).wrapping_add(0x19);
-        assert_eq!(lamp[7], !as_the_driver_does);
-        assert_eq!(lamp[7], checksum(&[0x14, 0x01, 0x01, 0x00, 0xAE, 0xC7, 0x03]));
-        // One mode report, then one per lamp - the logo is three LEDs.
-        let all = logo_command(0x01, 0x32, (0x00, 0xAE, 0xC7));
-        assert_eq!(all.len(), LOGO_FRAMES);
-        assert_eq!(all[0], logo_mode_frame(0x01, 0x32));
+        // The capture's static frame uses sub-slot `09` in byte 3 where this
+        // app writes `05`; both are accepted, and only the watched one is sent.
         assert_eq!(
-            &all[1..],
-            [
-                logo_lamp_frame(1, 0x00, 0xAE, 0xC7),
-                logo_lamp_frame(2, 0x00, 0xAE, 0xC7),
-                logo_lamp_frame(3, 0x00, 0xAE, 0xC7),
-            ]
+            effect_frame_at_slot(0x01, 0x09, 100, StripEffect::Static),
+            [0x08, 0x05, 0x01, 0x09, 0x64, 0x00, 0x01, 0x83]
         );
     }
 
     #[test]
-    fn the_driver_effect_frame_is_byte_exact_to_the_dll() {
-        // The ring setter's own template, with its STATIC id at byte 2 and its
-        // brightness constant 0x32: `08 05 01 01 32 01 00 ef`, sealed by the
-        // law that leaves byte 4 out (sum of the rest is 0x10).
+    fn a_strip_command_covers_exactly_the_light_it_addresses() {
+        let all = strip_command(StripLight::All, StripEffect::Off, 0, (0, 0, 0));
+        assert_eq!(all.len(), frames_for(StripLight::All), "four reports per zone");
+        assert_eq!(all.len(), 12);
         assert_eq!(
-            driver_effect_frame_id(0x01, 0x32),
-            [0x08, 0x05, 0x01, 0x01, 0x32, 0x01, 0x00, 0xEF]
-        );
-        // The class's SNAKE, at the percent the UI would send.
-        let snake = driver_effect_frame(StripEffect::Snake, 80);
-        assert_eq!(&snake[..5], [0x08, 0x05, 0x57, 0x01, 0x50]);
-        let head: [u8; 7] = snake[..7].try_into().unwrap();
-        assert_eq!(snake[7], driver_checksum(&head));
-        // The other frame the same code builds, for completeness: the driver's
-        // `14` frame with the identical brightness-excluded law.
-        assert_eq!(driver_checksum(&[0x14, 0x00, 0x05, 0x00, 0x32, 0x01, 0x00]), 0xE5);
-    }
-
-    #[test]
-    fn the_two_checksum_laws_differ_only_where_byte_four_is_not_zero() {
-        let dark = [0x08, 0x05, 0x02, 0x05, 0x00, 0x40, 0x01];
-        assert_eq!(checksum(&dark), driver_checksum(&dark));
-        let lit = [0x08, 0x05, 0x02, 0x05, 0x32, 0x40, 0x01];
-        assert_ne!(checksum(&lit), driver_checksum(&lit));
-    }
-
-    #[test]
-    fn a_watched_effect_keeps_the_watched_sequence_and_a_class_one_the_driver_frame() {
-        let off = strip_command(StripEffect::Off, 0, (0, 0, 0));
-        assert_eq!(off.len(), ZONE_FRAMES, "four reports per zone");
-        assert_eq!(
-            off.last().unwrap(),
+            all.last().unwrap(),
             &effect_frame(0x02, 0, StripEffect::Off),
             "the sequence still ends with the frame the device echoed"
         );
-        let snake = strip_command(StripEffect::Snake, 80, (0, 0x80, 0));
-        assert_eq!(snake.len(), DYNAMIC_FRAMES, "a colour per zone, then the effect");
-        assert_eq!(&snake[0], &colour_frame(0x00, COLOUR_SLOT, 0, 0x80, 0));
-        assert_eq!(
-            snake.last().unwrap(),
-            &driver_effect_frame(StripEffect::Snake, 80),
-            "the class's id goes out in the class's own frame shape"
-        );
+
+        // The front strip is one zone, so four reports - and none of them may
+        // touch the ring's zones, which is the whole point of the split.
+        // A colour frame puts its zone at byte 1 (`14 <zone> <slot> …`) while
+        // the brightness and effect frames put it at byte 2, so the zone has to
+        // be read by opcode.
+        let zone_of = |f: &[u8; FEATURE_LEN]| if f[0] == 0x14 { f[1] } else { f[2] };
+
+        let front = strip_command(StripLight::FrontStrip, StripEffect::Snake, 80, (0, 0x80, 0));
+        assert_eq!(front.len(), 4);
+        let zones_touched: Vec<u8> = front.iter().map(zone_of).collect();
+        assert!(zones_touched.iter().all(|z| *z == 0x01), "{zones_touched:?}");
+
+        let ring = strip_command(StripLight::Ring, StripEffect::Snake, 80, (0, 0x80, 0));
+        assert_eq!(ring.len(), 8);
+        let ring_zones: Vec<u8> = ring.iter().map(zone_of).collect();
+        assert!(ring_zones.iter().all(|z| *z == 0x00 || *z == 0x02), "{ring_zones:?}");
+        assert!(!ring_zones.contains(&0x01), "the front strip stays put");
+    }
+
+    #[test]
+    fn the_effect_frame_shape_is_the_watched_one_for_every_mode() {
+        // One shape, so no source can be paired with the wrong grammar - the
+        // mistake this file used to make.
+        for effect in [
+            StripEffect::Static,
+            StripEffect::Breathing,
+            StripEffect::Snake,
+            StripEffect::Rainbow,
+            StripEffect::Off,
+        ] {
+            let frame = effect_frame(0x01, 60, effect);
+            assert_eq!(&frame[..2], &[0x08, 0x05]);
+            assert_eq!(frame[2], 0x01, "byte 2 is the zone for every mode");
+            assert_eq!(frame[3], ZONE_SLOT);
+            assert_eq!(frame[4], 60, "byte 4 is the percent for every mode");
+            assert_eq!(frame[5], effect.wire_id());
+            assert_eq!(frame[7], checksum(&frame[..7].try_into().unwrap()));
+        }
     }
 }

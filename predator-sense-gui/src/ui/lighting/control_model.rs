@@ -133,7 +133,7 @@ pub const PALETTE_COLOUR_KEYS: [&str; 7] = [
 ];
 
 /// The Darfon logo's effects, in its page's order (Off is its own tile, last).
-pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 2] = [LogoEffect::Static, LogoEffect::Breathing];
+pub const MAGIC_LOGO_EFFECTS: [LogoEffect; 4] = [LogoEffect::Static, LogoEffect::Breathing, LogoEffect::Snake, LogoEffect::Wave];
 
 /// The Helios 300 keyboard's Static, the one effect its page and the reference design show no speed
 /// for.
@@ -196,6 +196,8 @@ impl Tile {
                 .unwrap_or("chicony_effect_static"),
             Tile::MagicLogo(Some(LogoEffect::Static)) => "static_mode",
             Tile::MagicLogo(Some(LogoEffect::Breathing)) => "breath",
+            Tile::MagicLogo(Some(LogoEffect::Snake)) => "snake",
+            Tile::MagicLogo(Some(LogoEffect::Wave)) => "wave",
             Tile::CoverLogo(Some(mode)) => four_zone_label(mode),
             Tile::MagicLogo(None) | Tile::CoverLogo(None) => "light_bar_off",
         }
@@ -1926,20 +1928,30 @@ mod tests {
             [
                 Tile::MagicLogo(Some(LogoEffect::Static)),
                 Tile::MagicLogo(Some(LogoEffect::Breathing)),
+                Tile::MagicLogo(Some(LogoEffect::Snake)),
+                Tile::MagicLogo(Some(LogoEffect::Wave)),
                 Tile::MagicLogo(None)
             ]
         );
         let labels: Vec<&str> = darfon.iter().map(|t| t.label_key()).collect();
-        assert_eq!(labels, ["static_mode", "breath", "light_bar_off"]);
+        assert_eq!(
+            labels,
+            ["static_mode", "breath", "snake", "wave", "light_bar_off"]
+        );
         let icons: Vec<TileIcon> = darfon.iter().map(|t| t.icon()).collect();
         assert_eq!(
             icons,
             [
                 TileIcon::Effect("lighting-static-symbolic"),
                 TileIcon::Neutral,
+                TileIcon::Neutral,
+                TileIcon::Neutral,
                 TileIcon::Effect("lighting-off-symbolic")
             ]
         );
+        // Key coverage across the language tables is not asserted here — the
+        // i18n module has no per-language lookup to test against. `snake` was
+        // added beside `breath` in each of the nine tables (counted: 9 each).
         let ene = tiles(PreviewLight::Logo, &logo(LogoKind::Ene));
         assert_eq!(
             ene,

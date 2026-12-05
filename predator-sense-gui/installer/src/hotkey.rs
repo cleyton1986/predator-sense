@@ -2268,7 +2268,7 @@ fn send_strip_frames(
         .write(true)
         .open(node)
         .map_err(|error| format!("não foi possível abrir {}: {error}", node.display()))?;
-    let frames = darfon::strip_command(effect, brightness, color);
+    let frames = darfon::strip_command(darfon::StripLight::All, effect, brightness, color);
     for (index, content) in frames.iter().enumerate() {
         let mut report = vec![0u8; darfon::WIRE_LEN];
         report[1..].copy_from_slice(content);
@@ -3043,11 +3043,25 @@ mod tests {
 
     #[test]
     fn a_saved_mode_the_strip_cannot_spell_is_not_replayed() {
-        // `Strobe` is a WMI-bar mode with no id in the strip's numbering;
-        // sending it would put a frame the device stores and never shows.
-        let config: Config =
-            serde_json::from_str(r#"{"light_bar": {"mode": "Strobe"}}"#).unwrap();
-        let saved = config.light_bar.unwrap();
-        assert_eq!(darfon::effect_named(&saved.mode), None);
+        // A mode name with no entry in the numbering is refused rather than
+        // written: the device would store the frame, echo it back and show
+        // nothing, so a wrong name is indistinguishable from a working one.
+        //
+        // `Strobe` used to be that name - it was a WMI-bar mode the strip's
+        // class table had no entry for - but the strip's numbering is the
+        // official app's mode table, where `STROBE` is 0x07, so it now maps and
+        // the guard is exercised with a name no table spells.
+        let strobe: Config = serde_json::from_str(r#"{"light_bar": {"mode": "Strobe"}}"#).unwrap();
+        assert_eq!(
+            darfon::effect_named(&strobe.light_bar.unwrap().mode),
+            Some(darfon::StripEffect::Strobe),
+            "Strobe is in the app mode table"
+        );
+        for name in ["Firework", "Garden", "MilkyWay", ""] {
+            let config: Config =
+                serde_json::from_str(&format!(r#"{{"light_bar": {{"mode": "{}"}}}}"#, name)).unwrap();
+            let saved = config.light_bar.unwrap();
+            assert_eq!(darfon::effect_named(&saved.mode), None, "{name} must not map");
+        }
     }
 }

@@ -347,33 +347,47 @@ pub fn transport() -> Option<Transport> {
 impl LightBarMode {
     /// The strip's effect for this mode, or `None` where this grammar has no
     /// such effect.
-    pub fn strip_effect(self) -> Option<predator_sense_protocol::darfon::StripEffect> {
+    /// Every app bar mode reaches the strip chip now.
+    pub fn strip_effect_supported(self) -> bool {
+        true
+    }
+
+    /// The strip's mode for this chip. Every app light-bar mode now maps to
+    /// one: the numbering they share is the official app's mode table, and the
+    /// strip chip's frames carry it in the same byte the captured traffic does
+    /// (`darfon::StripEffect` records what was watched and what was not).
+    pub fn strip_effect(self) -> predator_sense_protocol::darfon::StripEffect {
         use predator_sense_protocol::darfon::StripEffect;
-        Some(match self {
+        match self {
             Self::Static => StripEffect::Static,
             Self::Breathing => StripEffect::Breathing,
-            // The ring's only wave: its class registers `ROWWAVE`, and `WAVE`
-            // (`0x04`) belongs to the logo and keyboard classes.
-            Self::Wave => StripEffect::RowWave,
-            Self::Snake => StripEffect::Snake,
+            Self::Neon => StripEffect::Neon,
+            Self::Rainbow => StripEffect::Rainbow,
+            Self::Wave => StripEffect::Wave,
             Self::Ripple => StripEffect::Ripple,
+            Self::Scanner => StripEffect::Scanner,
+            Self::Strobe => StripEffect::Strobe,
+            Self::Snake => StripEffect::Snake,
+            Self::SnakeRainbow => StripEffect::SnakeRainbow,
+            Self::Lightning => StripEffect::Lightning,
+            Self::Stack => StripEffect::Stack,
+            Self::MotionPoint => StripEffect::MotionPoint,
+            Self::ZoomIn => StripEffect::ZoomIn,
             Self::Off => StripEffect::Off,
-            // Registered by other classes only, or by no class in the driver:
-            // the WMI bar's `Scanner` id 0x06 is a different firmware's table
-            // (0x06 there is `RAIN_DROP`, which is not this app's Scanner), and
-            // `Neon`/`Rainbow`/`Lightning`/`Stack`/`MotionPoint`/`ZoomIn`/
-            // `SnakeRainbow` come from the app's scenario enum, not from this
-            // chip. None of them is offered on this page.
-            Self::Neon
-            | Self::Rainbow
-            | Self::Lightning
-            | Self::Stack
-            | Self::MotionPoint
-            | Self::SnakeRainbow
-            | Self::ZoomIn
-            | Self::Strobe
-            | Self::Scanner => return None,
-        })
+        }
+    }
+
+    fn strip_light_for(_state: &LightBarState) -> predator_sense_protocol::darfon::StripLight {
+        Self::strip_light()
+    }
+
+    /// The light a strip setting is addressed to on this chassis. The page has
+    /// one bar control today, so both physical lights move together; the zones
+    /// are split in the protocol so a second control needs only a different
+    /// value here (`PH18-73-FINDINGS.md` §21: zone `0x01` is the front strip
+    /// and hand rest, and it is measured to follow its own writes).
+    pub fn strip_light() -> predator_sense_protocol::darfon::StripLight {
+        predator_sense_protocol::darfon::StripLight::All
     }
 }
 
@@ -432,12 +446,9 @@ fn no_bar_error() -> String {
 /// zone, brightness and effect only, so the bar's speed control does nothing
 /// on this chassis (recorded in `PH18-73-FINDINGS.md`, not papered over).
 fn write_strip(state: &LightBarState) -> Result<(), String> {
-    let effect = match state.mode.strip_effect() {
-        Some(effect) => effect,
-        None => return Err(tf("hid_rgb_err_unsupported_mode", &[])),
-    };
     crate::hardware::magic_rgb::set_strip(
-        effect,
+        LightBarMode::strip_light_for(state),
+        state.mode.strip_effect(),
         state.brightness,
         state.red,
         state.green,
@@ -560,7 +571,7 @@ fn strip_modes() -> Vec<LightBarMode> {
     let mut modes: Vec<LightBarMode> = LightBarMode::ALL
         .into_iter()
         .chain(LightBarMode::EXTENDED)
-        .filter(|mode| *mode != LightBarMode::Off && mode.strip_effect().is_some())
+        .filter(|mode| *mode != LightBarMode::Off && mode.strip_effect_supported())
         .collect();
     modes.push(LightBarMode::Off);
     modes
@@ -983,74 +994,72 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_page_offers_the_effects_the_ring_class_registers() {
+    // Was `the_strip_page_offers_the_effects_the_ring_class_registers`, which
+    // offered five modes because four of the app's names had no id in the
+    // driver class's records - records whose numbers turn out to be zones.
+    fn the_strip_page_offers_the_app_mode_table() {
         let modes = strip_modes();
         assert_eq!(
             modes,
             vec![
                 LightBarMode::Static,
                 LightBarMode::Breathing,
+                LightBarMode::Neon,
+                LightBarMode::Rainbow,
                 LightBarMode::Wave,
                 LightBarMode::Ripple,
+                LightBarMode::Scanner,
+                LightBarMode::Strobe,
                 LightBarMode::Snake,
+                LightBarMode::SnakeRainbow,
+                LightBarMode::Lightning,
+                LightBarMode::Stack,
+                LightBarMode::MotionPoint,
+                LightBarMode::ZoomIn,
                 LightBarMode::Off,
             ]
         );
         assert_eq!(modes.last(), Some(&LightBarMode::Off), "Off stays last");
-        // Every offered mode has an id in the rear device's own table, and
-        // nothing outside that table is offered: `Neon`, `Rainbow`, `Stack`
-        // and the rest are the app's other transports' vocabulary, not this
-        // chip's.
-        for mode in &modes {
-            let effect = mode.strip_effect().expect("offered means mappable");
-            if effect.provenance() == predator_sense_protocol::darfon::EffectProvenance::RingClass {
-                assert!(
-                    predator_sense_protocol::darfon::ring_effect_id(effect.vendor_name())
-                        == Some(effect.wire_id()),
-                    "{mode:?} would send an id the ring does not register"
-                );
-            }
-        }
-        for absent in [
-            LightBarMode::Neon,
-            LightBarMode::Rainbow,
-            LightBarMode::Lightning,
-            LightBarMode::Stack,
-            LightBarMode::MotionPoint,
-            LightBarMode::ZoomIn,
-            LightBarMode::SnakeRainbow,
-            LightBarMode::Strobe,
-            LightBarMode::Scanner,
-        ] {
-            assert!(!modes.contains(&absent), "{absent:?} is not this chip's effect");
-            assert!(absent.strip_effect().is_none(), "{absent:?} must not map");
+        // Every app bar mode now reaches this chip: the numbering they carry is
+        // the official app's mode table, which the captured traffic on this
+        // chassis puts in the same byte of the same frame shape. The earlier
+        // version of this test asserted the opposite - that `Neon`, `Rainbow`,
+        // `Stack` and the rest were "not this chip's effect" - because the ids
+        // had been read out of the driver class's registration records, where
+        // numbers like `0x5d` turn out to sit in the *zone* byte of a real
+        // frame. See `darfon::StripEffect`.
+        for mode in LightBarMode::ALL.iter().chain(LightBarMode::EXTENDED.iter()) {
+            assert!(modes.contains(mode), "{mode:?} should be offered on the strip");
         }
     }
 
     #[test]
     fn the_strip_shows_its_effects_as_named_only() {
-        // Accepted-and-echoed is not the same as watched: only Static and Off
-        // have been seen as light on a PH18-73, so the page must not run the
-        // PH16-71's simulation of an animation nobody has seen here.
+        // Accepted-and-echoed is not the same as watched. Static, Off and
+        // Snake (cycling) have been seen on a PH18-73; the rest of the table
+        // is numbered from the official app but not yet watched, so the page
+        // still must not run the PH16-71's simulation of an animation nobody
+        // has seen here.
         assert!(effects_are_unseen(Some(Transport::UsbStrip)));
         assert!(!effects_are_unseen(None), "no bar, no claim about its effects");
     }
 
     #[test]
     fn the_strip_sends_the_watched_bytes_for_static_and_off() {
-        // The two bytes watched as light on the machine, and therefore the two
-        // a regression here would silently break: rewriting them to the
-        // driver's own `STATIC`/`OFF` is defensible on provenance and has
-        // never been seen to light anything.
-        assert_eq!(LightBarMode::Static.strip_effect().unwrap().wire_id(), 0x00);
-        assert_eq!(LightBarMode::Off.strip_effect().unwrap().wire_id(), 0x40);
-        // The dynamic three carry the rear class's ids: `SNAKE` is 0x57 here
-        // and 0x03 on the logo class, so a code copied from another table is a
-        // frame the strip stores and renders as something else.
-        assert_eq!(LightBarMode::Snake.strip_effect().unwrap().wire_id(), 0x57);
-        assert_eq!(LightBarMode::Wave.strip_effect().unwrap().wire_id(), 0x5D);
-        assert_eq!(LightBarMode::Ripple.strip_effect().unwrap().wire_id(), 0x58);
-        assert_eq!(LightBarMode::Breathing.strip_effect().unwrap().wire_id(), 0x02);
+        // Watched on the machine: `0x00` holds one colour and `0x40` goes dark.
+        assert_eq!(LightBarMode::Static.strip_effect().wire_id(), 0x00);
+        assert_eq!(LightBarMode::Off.strip_effect().wire_id(), 0x40);
+        // Corrected ids, from the official app's mode table and confirmed by a
+        // frame the vendor itself sent on this class of machine
+        // (`08 05 5d 05 64 08 01` - zone 5d, mode 08): Snake is 0x08, and
+        // `0x57`/`0x58`/`0x5d` are zone numbers, not effects. `0x08` is also
+        // the one watched animating on the front strip (cycling colour across
+        // the sample window), which is why its provenance is `Watched`.
+        assert_eq!(LightBarMode::Snake.strip_effect().wire_id(), 0x08);
+        assert_eq!(LightBarMode::Wave.strip_effect().wire_id(), 0x04);
+        assert_eq!(LightBarMode::Ripple.strip_effect().wire_id(), 0x05);
+        assert_eq!(LightBarMode::Breathing.strip_effect().wire_id(), 0x01);
+        assert_eq!(LightBarMode::Rainbow.strip_effect().wire_id(), 0x03);
     }
 
     #[test]
@@ -1070,7 +1079,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 predator_sense_protocol::darfon::effect_named(&name),
-                mode.strip_effect(),
+                Some(mode.strip_effect()),
                 "{name} disagrees between the page and the login replay"
             );
         }

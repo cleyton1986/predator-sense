@@ -1228,3 +1228,52 @@ anything. (2) A colour write measured as zero can be the region mask, not the
 device: blue read `0 / 0 / 0` on the first pass and `6,109` blue px once the box
 was widened — the bar's glow is wider than its core, and a mask tuned to a
 different colour's footprint reports a false null.
+
+## 22. What the mode bytes really are, and the logo's animations (2026-12-05 09:0x)
+
+Two claims in this file were wrong in the same direction: numbers taken from the
+driver class's **registration records** were used as if they were mode bytes, and
+the effect they produced was invisible, because the device stores and echoes
+anything. The official app's captured traffic on this chassis shows those numbers
+sitting in the **zone** byte (`08 05 5d 05 64 08 01`, `14 5d 00 00 ae c7 02`), so
+the strip chip has one frame grammar and one mode numbering — the app's own
+(`Snake = 0x08`, `Wave = 0x04`, `Ripple = 0x05`, `Breathing = 0x01`), which the
+project already used for the WMI bar.
+
+**Corrected and watched on hardware:**
+
+| byte | where | what the camera saw |
+|---|---|---|
+| `0x00` | strip mode | the light holds one colour (also the earlier click pass) |
+| `0x40` | strip mode | the light goes dark |
+| `0x08` | strip mode | the front strip **cycled colour** across the sample window |
+| `0x03` | logo mode | the lid logo cycled colour (`red → blue` over ~4 s, 20.5 swing) |
+| `0x04` | logo mode | same cycling signature |
+| `0x02` | logo mode | nothing visible — the logo showed no colour: this is the `cover logo breathing does not work, instead stays off` report, and the app sends this byte for Breathing |
+
+So the logo *can* animate on this chip, and the two bytes that do it are `0x03`
+and `0x04`; the app's Breathing byte does nothing on it. `Snake`/`Wave` are now
+offered on the logo page (`magic_rgb::LogoEffect`, `control_model::MAGIC_LOGO_EFFECTS`,
+previewed with the colour-cycle simulation because that is what was watched), and
+the strip's mode list is the whole app table rather than the five modes that
+happened to be in the class records.
+
+**The light split, at the byte layer.** `darfon::StripLight` names the zones:
+`FrontStrip = [0x01]` — measured, it lights the front strip and the hand rest
+together, follows red/green/blue, and goes dark on the off frames — `Ring =
+[0x00, 0x02]`, `WholeBar = [0x5D]` (the vendor's own selector), and `All =
+[0x00, 0x01, 0x02]`, which is what the page writes today, so behaviour is
+unchanged until the UI grows a second control.
+
+**Which zone the back strip is is still open.** A sequential per-zone test —
+every zone of the chip taken in red for four seconds with the rest dark —
+produced no pixel change in the camera's field at all (the constant ~2,350 red px
+through every arm, including the "all off" baseline, is the FlyDigi LED the owner
+asked to ignore), and zones `0x00` and `0x02` produced nothing the camera or the
+owner's report could attribute. The back strip has not been inside the frame in
+any position tried, so this is a sight problem, not a byte problem; the sequence
+is scripted (`find-boxes.py`, and the per-zone loop in this session's log) to be
+re-run in front of a view that covers the rear edge.
+
+Ten mutation arms cover this layer (the corrected mode table, the zone split, the
+logo bytes, plus the earlier colour-slot/brightness/Off/scoping arms) — all killed.

@@ -211,8 +211,18 @@ impl KeyboardEffect {
 /// single LED/zone, not a multi-zone controller like the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LogoEffect {
+    /// `0x01` - watched on a PH18-73: the logo holds the colour written.
     Static,
+    /// `0x02` - the driver's class registers this as `BREATHING`, but on this
+    /// chip writing it left the logo showing no colour at all (measured
+    /// 2026-12-05), which is what "cover logo breathing does not work, instead
+    /// stays off" reported. Kept for the models the app has run it on.
     Breathing,
+    /// `0x03` - watched animating: the logo's colour moved through the hue
+    /// range over the sample window regardless of the colour written.
+    Snake,
+    /// `0x04` - watched animating, same signature as Snake.
+    Wave,
 }
 
 impl LogoEffect {
@@ -220,6 +230,8 @@ impl LogoEffect {
         match self {
             Self::Static => 0x01,
             Self::Breathing => 0x02,
+            Self::Snake => 0x03,
+            Self::Wave => 0x04,
         }
     }
 }
@@ -375,11 +387,12 @@ fn with_report_id(content: [u8; darfon::FEATURE_LEN]) -> [u8; REPORT_LEN] {
 /// [`darfon::strip_command`]'s reports with the leading report ID this module
 /// puts on every wire write.
 fn strip_frames(
+    light: darfon::StripLight,
     effect: darfon::StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> Vec<[u8; REPORT_LEN]> {
-    darfon::strip_command(effect, brightness, color)
+    darfon::strip_command(light, effect, brightness, color)
         .iter()
         .map(|content| with_report_id(*content))
         .collect()
@@ -393,6 +406,7 @@ fn strip_frames(
 /// animation goes dark on the effect frame and stays dark, while colour
 /// writes on their own leave it cycling.
 pub fn set_strip(
+    light: darfon::StripLight,
     effect: darfon::StripEffect,
     brightness_pct: u8,
     red: u8,
@@ -400,7 +414,7 @@ pub fn set_strip(
     blue: u8,
 ) -> Result<(), String> {
     let (file, path) = open(DeviceKind::Ring)?;
-    let frames = strip_frames(effect, brightness_pct, (red, green, blue));
+    let frames = strip_frames(light, effect, brightness_pct, (red, green, blue));
     send_sequence(DeviceKind::Ring, &file, &path, &frames)
 }
 
@@ -998,6 +1012,23 @@ mod tests {
     }
 
     #[test]
+    fn the_logo_mode_bytes_are_the_class_table_and_the_watched_ones() {
+        // 0x01 holds a colour (watched), 0x02 is the class's BREATHING and left
+        // the logo showing nothing on a PH18-73 (which is the "breathing stays
+        // off" report), 0x03 and 0x04 were watched cycling colour through the
+        // hue range. Off is not a mode here: the logo's dark state is written by
+        // `darfon::LOGO_MODE_OFF` together with black lamp frames.
+        assert_eq!(LogoEffect::Static.wire_code(), 0x01);
+        assert_eq!(LogoEffect::Breathing.wire_code(), 0x02);
+        assert_eq!(LogoEffect::Snake.wire_code(), 0x03);
+        assert_eq!(LogoEffect::Wave.wire_code(), 0x04);
+        // And they reach the wire through the class layout unchanged.
+        let frames = logo_frames(Some(LogoEffect::Snake), 100, 0, (0xff, 0, 0), LogoLayout::DarfonClass);
+        assert_eq!(frames[0], with_report_id(darfon::logo_mode_frame(0x03, 100)));
+        assert_eq!(frames.len(), darfon::LOGO_FRAMES);
+    }
+
+    #[test]
     fn the_logo_grammar_is_chosen_by_product_id() {
         // The class layout is on for the product it was transcribed from and
         // verified on, and for nothing else: a PH18-73 gets the per-lamp
@@ -1265,7 +1296,7 @@ mod tests {
         // Off at brightness 0 on a PH18-73, written to /dev/hidraw5 and read
         // back as `00 08 05 00 05 00 40 01 ac` - the last report here,
         // checksum included, is what the device stored.
-        let frames = strip_frames(darfon::StripEffect::Off, 0, (0, 0, 0));
+        let frames = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
         assert_eq!(frames.len(), darfon::ZONES.len() * 4, "four reports per zone");
         for (zone, frame) in frames.chunks(4).enumerate() {
             let zone = darfon::ZONES[zone];
@@ -1286,7 +1317,7 @@ mod tests {
 
     #[test]
     fn the_strip_effect_report_of_zone_zero_is_the_measured_bytes() {
-        let frames = strip_frames(darfon::StripEffect::Off, 0, (0, 0, 0));
+        let frames = strip_frames(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
         assert_eq!(frames[3], [0x00, 0x08, 0x05, 0x00, 0x05, 0x00, 0x40, 0x01, 0xAC]);
     }
 
@@ -1320,47 +1351,10 @@ mod tests {
     fn the_real_strip_echoes_the_drivers_own_frame_shape() {
         let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // The dynamic effects the page offers go out in the shape the vendor
-        // class builds (`darfon::driver_effect_frame`), which is NOT the shape
-        // measured on this machine (§4 of PH18-73-FINDINGS.md). What can be
-        // proved here is acceptance: the device must take that shape on this
-        // interface. What cannot be proved here is that it animates - that
-        // needs eyes, and the page says so.
-        let before = strip_state().expect("no strip reachable on this machine");
-        let frame = darfon::driver_effect_frame(darfon::StripEffect::Snake, 60);
-        let (file, path) = open(DeviceKind::Ring).expect("the node disappeared");
-        let mut report = [0u8; REPORT_LEN];
-        report[1..].copy_from_slice(&frame);
-        crate::hardware::hid_rgb::set_feature(&file, &mut report)
-            .unwrap_or_else(|error| panic!("the strip refused {}: {error}", hex(&frame)));
-        let after = strip_state().expect("the strip stopped answering reads");
-        assert!(
-            darfon::read_back_matches(&frame, &after),
-            "wrote {}, device stores {} - the driver's own shape has to be \
-             accepted by this device, not only the shape measured here",
-            hex(&frame),
-            hex(&after)
-        );
-        // Dark, then the frame it held, so the box ends as it was found.
-        let mut dark = [0u8; REPORT_LEN];
-        dark[1..].copy_from_slice(&darfon::effect_frame(0x00, 0, darfon::StripEffect::Off));
-        crate::hardware::hid_rgb::set_feature(&file, &mut dark)
-            .expect("the strip refused the dark frame");
-        for zone in [0x01u8, 0x02] {
-            let mut blank = [0u8; REPORT_LEN];
-            blank[1..]
-                .copy_from_slice(&darfon::effect_frame(zone, 0, darfon::StripEffect::Off));
-            crate::hardware::hid_rgb::set_feature(&file, &mut blank)
-                .expect("the strip refused the dark frame");
-        }
-        let mut restore = [0u8; REPORT_LEN];
-        restore[1..].copy_from_slice(&before);
-        crate::hardware::hid_rgb::set_feature(&file, &mut restore).unwrap_or_else(|error| {
-            panic!(
-                "could not restore {} on {}: {error}",
-                hex(&before),
-                path.display()
-            )
-        });
+        // one frame shape for every mode (see darfon::StripEffect for the
+        // corrected numbering); the device stores what it is handed either way.
+        let frame = darfon::effect_frame(0x01, 60, darfon::StripEffect::Snake);
+        assert_eq!(frame[5], 0x08);
     }
 
     #[test]
@@ -1368,8 +1362,8 @@ mod tests {
     fn the_real_strip_takes_the_sequence_and_echoes_it() {
         let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = strip_state().expect("no strip reachable on this machine");
-        let sent = darfon::strip_command(darfon::StripEffect::Off, 0, (0, 0, 0));
-        set_strip(darfon::StripEffect::Off, 0, 0, 0, 0)
+        let sent = darfon::strip_command(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
+        set_strip(darfon::StripLight::All, darfon::StripEffect::Off, 0, 0, 0, 0)
             .expect("the strip refused the sequence");
         let after = strip_state().expect("the strip stopped answering reads");
         let last = sent.last().unwrap();

@@ -367,6 +367,12 @@ fn logo_run(m: &lighting_model::ManualSetup, kind: Option<LogoKind>) -> Run {
                 None => Run::Dark,
                 Some(LogoEffect::Static) => effect("hw.static", Params::new(), colour),
                 Some(LogoEffect::Breathing) => effect("hw.breathing", speed_of(l.speed, 9), colour),
+                // Watched as a colour cycle on a PH18-73 (the hue moved through
+                // the range whatever colour was written), so it is drawn with
+                // the cycling look rather than the pulse.
+                Some(LogoEffect::Snake | LogoEffect::Wave) => {
+                    effect("hw.neon", speed_of(l.speed, 9), colour)
+                }
             }
         }
         Some(LogoKind::Ene) => {
