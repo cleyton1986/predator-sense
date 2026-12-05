@@ -1866,3 +1866,28 @@ and the only "moving" pixels were a 2 px column at the old band's left edge; the
 showed a dark room. That variance run is **void**, and the rule it re-proves is that a
 region is only valid for the frame it was derived from — re-derive after any move, and
 re-run the known positive before believing any number.
+
+## 32. On `0d62:a01a` the effect frame commits the colour, and two of my own harnesses proved it by failing (2026-12-05 21:0x-21:2x)
+
+The rear strip and the cover logo share one chip, so the question became whether one
+page's write owns the other's light. Two probes of mine answered a different question
+first, because both were broken:
+
+- `colour-order.sh` sent **colour frames only**, after a clear that set the strip's zone
+  brightness to 0 % and its mode to `0x40`. The owner's answer - "always off" - was the
+  harness, not the device. An arm has to arm its own subject.
+- `colour-order3.sh` fixed the brightness but put the frames in the order
+  **brightness/effect → colour**, and the strip stayed dark; the earlier
+  `bar-shared-mode.sh` had used **colour → brightness/effect** and lit it (the owner saw
+  the strip take a colour there). Same bytes, same zone, different order.
+
+So the rule on this chip is: **the `08 05 <zone> 05 <pct> <mode> 01` frame commits the
+colour that was written before it** - a colour write that arrives after it does not
+repaint the light. That is why §23's solid blue needed the effect frame last, and it is
+also the order the app's `strip_frames_for` already uses (brightness, colour, colour,
+effect), so the page is not writing the wrong order; any probe that "reorders a group"
+is measuring its own harness.
+
+The remaining question - whether the logo's write steals the strip's colour when both
+groups use the app's internal order - is what `group-order.sh` measures: G1 strip-group
+first / logo-group last, G2 the reverse. Owner's readout recorded when it lands.
