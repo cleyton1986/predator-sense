@@ -415,6 +415,10 @@ pub fn tiles(light: PreviewLight, cx: &Context) -> Vec<Tile> {
                 .chain([None])
                 .map(Tile::MagicLogo)
                 .collect(),
+            Some(LogoKind::Wmi) => vec![
+                Tile::CoverLogo(Some(RgbMode::Static)),
+                Tile::CoverLogo(None),
+            ],
             Some(LogoKind::Ene) => cx
                 .cover_logo_effects
                 .iter()
@@ -781,12 +785,17 @@ fn logo_view(view: &mut View, m: &ManualSetup, cx: &Context) {
                 view.speed = Some(steps(OTHER_SPEED, l.speed));
             }
         }
-        Some(LogoKind::Ene) => {
+        Some(LogoKind::Ene | LogoKind::Wmi) => {
             view.reset = true;
             let Some(l) = &m.cover_logo else {
                 return;
             };
-            let tile = Tile::CoverLogo(l.enabled.then_some(l.config.mode));
+            let mode = if cx.hw().logo == Some(LogoKind::Wmi) {
+                RgbMode::Static
+            } else {
+                l.config.mode
+            };
+            let tile = Tile::CoverLogo(l.enabled.then_some(mode));
             if !view.tiles.contains(&tile) {
                 return;
             }
@@ -794,7 +803,7 @@ fn logo_view(view: &mut View, m: &ManualSetup, cx: &Context) {
             if !l.enabled {
                 return;
             }
-            if l.config.mode == RgbMode::Static {
+            if mode == RgbMode::Static {
                 view.colour = Some(Colour::One([l.config.red, l.config.green, l.config.blue]));
             } else {
                 view.speed = Some(steps(OTHER_SPEED, l.config.speed));
@@ -1067,7 +1076,7 @@ pub fn set_colour(
                 let l = magic_logo(m);
                 (l.red, l.green, l.blue) = (red, green, blue);
             }
-            Some(LogoKind::Ene) => {
+            Some(LogoKind::Ene | LogoKind::Wmi) => {
                 let l = cover_logo(m);
                 (l.config.red, l.config.green, l.config.blue) = (red, green, blue);
             }
@@ -1100,7 +1109,7 @@ pub fn set_speed(setup: &mut LightingSetup, cx: &Context, light: PreviewLight, v
         (PreviewLight::Logo, _) => match cx.hw().logo {
             Some(LogoKind::Darfon) => magic_logo(m).speed = value.min(OTHER_SPEED.1),
             Some(LogoKind::Ene) => cover_logo(m).config.speed = value.min(OTHER_SPEED.1),
-            None => {}
+            Some(LogoKind::Wmi) | None => {}
         },
     }
 }
@@ -1918,6 +1927,70 @@ mod tests {
     /// Off (its page's "Turn off"); the ENE logo the effects its capability report advertises
     /// and Off (its power switch). Named by the old pages' keys, Static and Off with their
     /// icons, the rest the neutral mark.
+    #[test]
+    fn wmi_logo_offers_only_static_and_off() {
+        let cx = logo(LogoKind::Wmi);
+
+        assert_eq!(
+            tiles(PreviewLight::Logo, &cx),
+            [
+                Tile::CoverLogo(Some(RgbMode::Static)),
+                Tile::CoverLogo(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn wmi_logo_preserves_custom_rgb_across_off_and_on() {
+        let cx = logo(LogoKind::Wmi);
+        let mut setup = logo_setup(ManualSetup::default());
+        let custom = [0x12, 0xab, 0x67];
+
+        choose(
+            &mut setup,
+            &cx,
+            Tile::CoverLogo(Some(RgbMode::Static)),
+        );
+
+        set_colour(&mut setup, &cx, PreviewLight::Logo, None, custom);
+
+        let v = view(&setup, PreviewLight::Logo, &cx);
+        assert_eq!(v.colour, Some(Colour::One(custom)));
+        assert_eq!(v.speed, None);
+
+        let applied = lighting_model::plan(&setup, &cx.lights)
+            .cover_logo
+            .unwrap();
+
+        assert!(applied.enabled);
+        assert_eq!(applied.config.mode, RgbMode::Static);
+        assert_eq!(
+            [applied.config.red, applied.config.green, applied.config.blue],
+            custom
+        );
+
+        choose(&mut setup, &cx, Tile::CoverLogo(None));
+
+        let off = lighting_model::plan(&setup, &cx.lights)
+            .cover_logo
+            .unwrap();
+
+        assert!(!off.enabled);
+        assert_eq!(
+            [off.config.red, off.config.green, off.config.blue],
+            custom
+        );
+
+        choose(
+            &mut setup,
+            &cx,
+            Tile::CoverLogo(Some(RgbMode::Static)),
+        );
+
+        let v = view(&setup, PreviewLight::Logo, &cx);
+        assert_eq!(v.colour, Some(Colour::One(custom)));
+    }
+
     #[test]
     fn the_logos_offer_what_their_pages_offered() {
         let darfon = tiles(PreviewLight::Logo, &logo(LogoKind::Darfon));

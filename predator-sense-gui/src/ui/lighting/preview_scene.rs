@@ -369,13 +369,18 @@ fn logo_run(m: &lighting_model::ManualSetup, kind: Option<LogoKind>) -> Run {
                 Some(LogoEffect::Breathing) => effect("hw.breathing", speed_of(l.speed, 9), colour),
             }
         }
-        Some(LogoKind::Ene) => {
+        Some(LogoKind::Ene | LogoKind::Wmi) => {
             let Some(l) = m.cover_logo.as_ref().filter(|l| l.enabled) else {
                 return Run::Dark;
             };
             let c = &l.config;
             let colour = vec![colour_hex([c.red, c.green, c.blue])];
-            match c.mode {
+            let mode = if kind == Some(LogoKind::Wmi) {
+                RgbMode::Static
+            } else {
+                c.mode
+            };
+            match mode {
                 RgbMode::Static => effect("hw.static", Params::new(), colour),
                 _ => effect("hw.neon", speed_of(c.speed, 9), colour),
             }

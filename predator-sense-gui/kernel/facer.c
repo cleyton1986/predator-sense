@@ -114,6 +114,8 @@ MODULE_LICENSE("GPL");
 #define ACER_WMID_GET_GAMING_SYS_INFO_METHODID 5
 #define ACER_WMID_SET_GAMING_STATIC_LED_METHODID 6
 #define ACER_WMID_GET_GAMING_RGB_KB_METHODID 7
+#define ACER_WMID_SET_COVER_LOGO_METHODID 12
+#define ACER_WMID_GET_COVER_LOGO_METHODID 13
 #define ACER_WMID_SET_GAMING_FAN_BEHAVIOR 14
 /* PWM fan control method ids (ported from mainline acer-wmi) */
 #define ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID 14
@@ -4296,6 +4298,149 @@ static ssize_t fan_behavior_show(struct device *dev, struct device_attribute *at
 static DEVICE_ATTR_RO(fan_behavior);
 
 /*
+ * PHN16-72 rear cover logo.
+ *
+ * The logo uses dedicated colour methods 12/13 and the enable gate
+ * in method 20, target 2. Unlike the generic WMI light bar, it does
+ * not take its RGB colour from the method-20 frame.
+ *
+ * Protocol reference: Div-Linuwu-Sense PR #20, adapted from Nekro-Sense.
+ * Independently verified on PHN16-72 / EQE_RTX hardware.
+ *
+ * Sysfs format: RRGGBB,brightness,enabled
+ */
+static int cover_logo_read(u8 reply[6])
+{
+	u8 selector[8] = { 1 };
+	int err;
+
+	mutex_lock(&lightbar_lock);
+	lightbar_pace();
+	err = lightbar_wmi(ACER_WMID_GET_COVER_LOGO_METHODID,
+			   selector, sizeof(selector), reply, 6);
+	lightbar_paced();
+	mutex_unlock(&lightbar_lock);
+
+	if (err)
+		return err;
+
+	if (reply[4] > 100)
+		return -EIO;
+
+	return 0;
+}
+
+static ssize_t cover_logo_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	u8 reply[6];
+	int err;
+
+	err = cover_logo_read(reply);
+	if (err)
+		return err;
+
+	/*
+	 * The firmware returns flags rather than a strict Boolean.
+	 * Hardware readback has shown both 0x01 and 0x03 when enabled.
+	 */
+	return sysfs_emit(buf, "%02x%02x%02x,%u,%u\n",
+			  reply[1], reply[2], reply[3], reply[4],
+			  !!(reply[5] & BIT(0)));
+}
+
+static ssize_t cover_logo_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	char input[16];
+	char *cursor, *rgb, *brightness_value, *enabled_value;
+	u32 colour, result = 0;
+	u8 brightness, enabled;
+	u8 colour_input[6] = { 1 };
+	u8 gate_input[16] = { [9] = 2 };
+	acpi_status status;
+	int err = 0;
+
+	if (!count || count >= sizeof(input) || memchr(buf, '\0', count))
+		return -EINVAL;
+
+	memcpy(input, buf, count);
+	input[count] = '\0';
+
+	if (input[count - 1] == '\n')
+		input[count - 1] = '\0';
+
+	cursor = input;
+	rgb = strsep(&cursor, ",");
+	brightness_value = strsep(&cursor, ",");
+	enabled_value = strsep(&cursor, ",");
+
+	if (!rgb || !brightness_value || !enabled_value || cursor)
+		return -EINVAL;
+
+	if (strlen(rgb) != 6 ||
+	    strspn(rgb, "0123456789abcdefABCDEF") != 6 ||
+	    kstrtou32(rgb, 16, &colour))
+		return -EINVAL;
+
+	if (!*brightness_value ||
+	    strspn(brightness_value, "0123456789") != strlen(brightness_value) ||
+	    kstrtou8(brightness_value, 10, &brightness) ||
+	    brightness > 100)
+		return -EINVAL;
+
+	if (strlen(enabled_value) != 1 ||
+	    (enabled_value[0] != '0' && enabled_value[0] != '1'))
+		return -EINVAL;
+
+	enabled = enabled_value[0] - '0';
+
+	if (!enabled)
+		brightness = 0;
+
+	colour_input[1] = (colour >> 16) & 0xff;
+	colour_input[2] = (colour >> 8) & 0xff;
+	colour_input[3] = colour & 0xff;
+	colour_input[4] = brightness;
+	colour_input[5] = enabled;
+	gate_input[0] = enabled;
+
+	/*
+	 * Keep the two WMI calls together under the same lock used by
+	 * the existing keyboard and light-bar writers.
+	 */
+	mutex_lock(&lightbar_lock);
+
+	lightbar_read_valid = false;
+	lightbar_pace();
+
+	status = WMI_gaming_execute_u8_array(
+		ACER_WMID_SET_COVER_LOGO_METHODID,
+		colour_input, sizeof(colour_input), &result);
+
+	if (ACPI_FAILURE(status) || (result & 0xff)) {
+		err = -EIO;
+		goto out_unlock;
+	}
+
+	status = WMI_gaming_execute_u8_array(
+		ACER_WMID_SET_GAMINGKBBL_METHODID,
+		gate_input, sizeof(gate_input), &result);
+
+	if (ACPI_FAILURE(status) || (result & 0xff))
+		err = -EIO;
+
+out_unlock:
+	lightbar_paced();
+	mutex_unlock(&lightbar_lock);
+
+	return err ? err : count;
+}
+
+static DEVICE_ATTR_RW(cover_logo);
+
+/*
  * GPU mux switch (hybrid vs discrete-only), the same misc-setting index the
  * Windows app uses (Set_System_GPUMode / Get_GPUMode_Support, index 2): 1 is
  * hybrid, 2 is discrete only. The attribute is only created when the
@@ -5588,6 +5733,21 @@ static int acer_platform_probe(struct platform_device *device)
 		dev_warn(&device->dev, "failed to create fan_behavior sysfs attribute\n");
 
 	/*
+	 * Rear cover logo: model-gated and exposed only after a successful
+	 * read-only firmware probe. No lighting writes during driver binding.
+	 */
+	if (dmi_match(DMI_SYS_VENDOR, "Acer") &&
+	    dmi_match(DMI_PRODUCT_NAME, "Predator PHN16-72") &&
+	    wmi_has_guid(WMID_GUID4)) {
+		u8 reply[6];
+
+		if (!cover_logo_read(reply) &&
+		    device_create_file(&device->dev, &dev_attr_cover_logo))
+			dev_warn(&device->dev,
+				 "failed to create cover_logo sysfs attribute\n");
+	}
+
+	/*
 	 * GPU mux: created only when the firmware answers the read with a valid
 	 * mode, see discrete_gpu_mode_show().
 	 */
@@ -5660,6 +5820,7 @@ static void acer_platform_remove(struct platform_device *device)
 	device_remove_file(&device->dev, &dev_attr_thermal_profile);
 	device_remove_file(&device->dev, &dev_attr_thermal_profile_supported);
 	device_remove_file(&device->dev, &dev_attr_fan_behavior);
+	device_remove_file(&device->dev, &dev_attr_cover_logo);
 	/* No-ops when predator_v4 was false and these were never created. */
 	device_remove_file(&device->dev, &dev_attr_mode_cycle_ac);
 	device_remove_file(&device->dev, &dev_attr_mode_cycle_battery);
