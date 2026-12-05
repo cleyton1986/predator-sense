@@ -1000,25 +1000,18 @@ pub(crate) fn firmware_write_needed(
     }
 }
 
-/// The tier the firmware's own thermal profile currently sits on, if this
-/// machine has a measured ranking to read it against.
+/// What the firmware thermal profile says, keeping "this machine has no
+/// applicable mapping" apart from "it has one and it could not be read".
 ///
-/// The calibration is consulted before the index on purpose: it is cached in
-/// memory, whereas reading the index is a WMI call, and callers run on UI
-/// timers. Machines without a ranked calibration never pay for it.
-/// What the firmware thermal profile says, keeping "this machine has no such
-/// control" apart from "it has one and it could not be read".
-///
-/// They are not the same fact for the policy: the first means the CPU state is
-/// the whole profile, the second means part of the machine is unaccounted for.
+/// A measured calibration takes precedence. Without a calibration, the
+/// official firmware index mapping used for writes is also used for readback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirmwareReading {
     Tier(PowerProfile),
-    /// No interface, no calibration, or one that was never ranked - nothing
-    /// here drives anything, so there is nothing to reconcile against.
+    /// No applicable firmware profile mapping exists.
     NotApplicable,
-    /// The interface exists and is calibrated, but the index did not read back
-    /// or maps to no tier.
+    /// An applicable mapping exists, but the current firmware index could
+    /// not be read or does not map to a supported tier.
     Unreadable,
 }
 
@@ -1028,23 +1021,81 @@ fn read_firmware_profile(cpu: Option<PowerProfile>) -> FirmwareReading {
 
 /// Split from the read so a caller that already has the index does not pay for
 /// a second WMI call to get it.
-fn firmware_reading_for(index: Option<u8>, cpu: Option<PowerProfile>) -> FirmwareReading {
-    let Some(calibration) = crate::hardware::thermal_profile::load() else {
-        return FirmwareReading::NotApplicable;
+fn firmware_reading_for(
+    index: Option<u8>,
+    cpu: Option<PowerProfile>,
+) -> FirmwareReading {
+    let calibration = crate::hardware::thermal_profile::load();
+
+    firmware_reading_from(
+        index,
+        cpu,
+        calibration.as_ref(),
+        || {
+            if crate::hardware::thermal_profile::is_available() {
+                crate::hardware::thermal_profile::cached_supported()
+            } else {
+                Vec::new()
+            }
+        },
+    )
+}
+
+/// Interpret the firmware index using the same mapping that would be used
+/// to write a profile. Hardware access is supplied lazily so calibrated
+/// machines do not need an additional supported-profile query.
+fn firmware_reading_from(
+    index: Option<u8>,
+    cpu: Option<PowerProfile>,
+    calibration: Option<&crate::hardware::thermal_profile::Calibration>,
+    supported: impl FnOnce() -> Vec<u8>,
+) -> FirmwareReading {
+    let Some(calibration) = calibration else {
+        let supported = supported();
+
+        // Without any recognized supported index, there is no official
+        // mapping to reconcile against.
+        if !PowerProfile::ALL
+            .into_iter()
+            .any(|profile| {
+                windows_static_index(profile, &supported).is_some()
+            })
+        {
+            return FirmwareReading::NotApplicable;
+        }
+
+        let Some(index) = index else {
+            return FirmwareReading::Unreadable;
+        };
+
+        // Invert the existing write mapping rather than maintaining a
+        // second table that could disagree with it.
+        return PowerProfile::ALL
+            .into_iter()
+            .find(|profile| {
+                windows_static_index(*profile, &supported) == Some(index)
+            })
+            .map(FirmwareReading::Tier)
+            .unwrap_or(FirmwareReading::Unreadable);
     };
+
     if !calibration.is_ranked() {
         return FirmwareReading::NotApplicable;
     }
+
     let Some(index) = index else {
         return FirmwareReading::Unreadable;
     };
-    // The CPU state goes in as a tie-breaker, not as an override. Where a
-    // machine has fewer firmware profiles than the app has tiers, one index
-    // stands for two tiers and cannot be inverted on its own; without this a
-    // Balanced selection reads back as Quiet, and the policy then chases a
-    // mismatch that never resolves.
-    match calibration.tier_for_index(index, cpu.map(|profile| profile.index() as u8)) {
-        Some(tier) => FirmwareReading::Tier(PowerProfile::from_index(tier as i8)),
+
+    // The CPU state is a tie-breaker, not an override. A measured firmware
+    // index may represent more than one tier on machines with fewer modes.
+    match calibration.tier_for_index(
+        index,
+        cpu.map(|profile| profile.index() as u8),
+    ) {
+        Some(tier) => {
+            FirmwareReading::Tier(PowerProfile::from_index(tier as i8))
+        }
         None => FirmwareReading::Unreadable,
     }
 }
@@ -1797,6 +1848,115 @@ mod tests {
         assert_eq!(windows_static_index(PowerProfile::Turbo, &[0, 1, 4]), None);
         assert_eq!(windows_static_index(PowerProfile::Eco, &[0, 1, 4, 5]), None);
         assert_eq!(windows_static_index(PowerProfile::Quiet, &[]), None);
+    }
+
+    #[test]
+    fn uncalibrated_firmware_profiles_round_trip() {
+        let supported = [0u8, 1, 4, 5, 6];
+
+        for profile in PowerProfile::ALL {
+            let index = windows_static_index(profile, &supported).unwrap();
+
+            assert_eq!(
+                firmware_reading_from(
+                    Some(index),
+                    None,
+                    None,
+                    || supported.to_vec(),
+                ),
+                FirmwareReading::Tier(profile),
+            );
+        }
+    }
+
+    #[test]
+    fn uncalibrated_firmware_change_overrides_stale_cpu_profile() {
+        assert_eq!(
+            firmware_reading_from(
+                Some(4),
+                Some(PowerProfile::Balanced),
+                None,
+                || vec![0, 1, 4, 5, 6],
+            ),
+            FirmwareReading::Tier(PowerProfile::Performance),
+        );
+    }
+
+    #[test]
+    fn uncalibrated_readback_rejects_unsupported_indices() {
+        for index in [Some(2), Some(5), Some(255), None] {
+            assert_eq!(
+                firmware_reading_from(
+                    index,
+                    Some(PowerProfile::Balanced),
+                    None,
+                    || vec![0, 1, 4],
+                ),
+                FirmwareReading::Unreadable,
+            );
+        }
+    }
+
+    #[test]
+    fn uncalibrated_readback_without_a_mapping_is_not_applicable() {
+        for supported in [vec![], vec![2, 3, 7]] {
+            assert_eq!(
+                firmware_reading_from(
+                    Some(2),
+                    Some(PowerProfile::Balanced),
+                    None,
+                    || supported,
+                ),
+                FirmwareReading::NotApplicable,
+            );
+        }
+    }
+
+    #[test]
+    fn measured_calibration_takes_precedence_over_the_official_mapping() {
+        use crate::hardware::thermal_profile::{Calibration, Measured};
+
+        let calibration = Calibration {
+            profiles: [5u8, 4, 1, 0, 6]
+                .into_iter()
+                .enumerate()
+                .map(|(position, index)| Measured {
+                    index,
+                    pl1_uw: Some((position as u64 + 1) * 20_000_000),
+                    pl2_uw: None,
+                })
+                .collect(),
+            measured: true,
+            advertised: vec![0, 1, 4, 5, 6],
+            firmware: String::new(),
+        };
+
+        assert_eq!(
+            firmware_reading_from(
+                Some(4),
+                Some(PowerProfile::Performance),
+                Some(&calibration),
+                || panic!("ranked calibration must not need the fallback"),
+            ),
+            FirmwareReading::Tier(PowerProfile::Quiet),
+        );
+    }
+
+    #[test]
+    fn unranked_calibration_does_not_use_the_official_fallback() {
+        use crate::hardware::thermal_profile::Calibration;
+
+        let calibration = Calibration::default();
+
+        assert_eq!(
+            firmware_reading_from(
+                Some(4),
+                Some(PowerProfile::Balanced),
+                Some(&calibration),
+                || panic!("unranked calibration must retain existing behavior"),
+            ),
+            FirmwareReading::NotApplicable,
+        );
     }
 
     use super::*;
