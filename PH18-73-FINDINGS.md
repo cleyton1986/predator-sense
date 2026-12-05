@@ -1587,3 +1587,71 @@ and its Feature-report inventory; the lane's two real-device strip cells still p
 the menu icon would test the old binary and appear to disprove the new one. Either run
 the lane build directly (`~/claude-scratch/20261204-psense-pr/upstream/predator-sense-gui/target/release/predator-sense`)
 or install the lane build over `/opt/predator-sense`.
+
+## 28. Turbo and PWM, run on the machine (2026-12-05 15:3x-16:0x)
+
+The answer to "does Turbo/PWM work now" was not in the source, so it was measured.
+
+**What the box actually had.** `/opt/predator-sense` held a 2026-11-28 install whose
+`kernel/` tree is **not** this branch's: `md5sum` says `06d866ec…` for the installed
+`facer.c` against `26dd0ac3…` for the lane's — the PH18-73 quirk entry is only in the
+lane's file. And no Acer WMI-extras module was loaded at all: `lsmod` had no
+`acer_wmi`/`facer`/`linuwu_sense`, `/sys/devices/platform/acer-wmi` did not exist,
+`/sys/firmware/acpi/platform_profile` was absent, and there was no `acer` hwmon.
+Loading the **mainline** `acer-wmi` proved the point: it created the platform device
+but gave *no* `turbo_state`, *no* `platform_profile`, and *no* fan or PWM files — so
+the earlier note in this file that "mainline acer-wmi already exposes `fan1_input`/
+`fan2_input` and all five profiles" described a box that was running a community fork
+of that driver, not mainline. (That fork, `linuwu_sense`, was among the tools the owner
+then had removed; `asense_rgb`, which *was* loaded, is the same family.)
+
+**What installing this branch's module did.** `dkms add . && dkms build/install -m facer -v 0.2`
+against kernel `7.3.4-3-MANJARO` built and signed `facer`, `acer-wmi-battery` and
+`acpi_ec`; with mainline unloaded and `blacklist acer_wmi` already in
+`/etc/modprobe.d/blacklist-acer_wmi.conf`, `modprobe facer` logged:
+
+```
+facer: Acer Laptop ACPI-WMI Extras
+facer: matched DMI quirk entry: Acer Predator PH18-73
+```
+
+and the interfaces appeared: `hwmon…/name = acer` with `fan1_input` (2216, 2331,
+3272 RPM across the session), `fan2_input`, `pwm1`, `pwm1_enable = 2` (automatic),
+`pwm2`, `pwm2_enable`; `/sys/firmware/acpi/platform_profile = performance` with the
+choice list; and `/sys/devices/platform/acer-wmi/turbo_state` now **`-rw-r--r--`**
+(mainline's was read-only `0444` at a different path), plus `thermal_profile = 5` and
+`thermal_profile_supported = 0x73`.
+
+**Behaviour, each step restored:**
+
+| control | written | observed | restored |
+|---|---|---|---|
+| PWM | `pwm1_enable 2 → 1`, `pwm1 = 255` | fan1 **2331 → 3045 RPM** in 4 s | `pwm1_enable = 2` |
+| Turbo | `turbo_state = 1` | reads back `1`; fan1 1653 RPM in that window | `turbo_state = 0` |
+| Profile | `platform_profile = quiet` | reads `quiet`; fan1 2331 → **1662 RPM** | `performance` |
+
+One measurement artefact worth recording: right after returning the fan to automatic,
+`fan1_input` read **0**. Re-reading three seconds later gave 2348 and then 2524 RPM —
+a tachometer sample settling after a forced speed change, not a stopped fan. Any harness
+that samples once after a PWM change will mis-read it.
+
+**An interaction this creates, and the code handles it correctly.** Loading the quirk
+creates `/dev/acer-gkbbl-0` and `/dev/acer-gkbbl-static-0` (mode `0666`) **on the same
+chassis whose bars are USB**. `--diagnose-lighting` with them present still reports
+`light bar: USB strip (no WMI node on this chassis)` and the two Darfon nodes, because
+`light_bar::transport()` asks the firmware (method 20) rather than trusting node
+existence — which is why two comments in this branch that called the absence of that
+node part of the chassis's identity have been corrected here: the node now exists on
+this machine, and the discriminator was never the node.
+
+**Still not proven:** loading at **boot**. `facer` carries three `wmi:` aliases and the
+blacklist file exists, and an `rmmod`/`modprobe` cycle re-creates the hwmon and the fan
+readings, so autoload on the WMI enumeration is the expected path; confirming it needs a
+reboot, which was not done. There is no `/etc/modules-load.d/facer.conf` entry (the
+installer's own module plan writes one only for modules it can guarantee, and an
+unresolvable name there would fail `systemd-modules-load` on every boot).
+
+**So:** Turbo, PWM and the profiles are now reachable and verified working on this
+laptop through predator-sense's own module; the fan-RPM reading works; and the PR text
+that called the quirk "experimental, not runtime-verified" can say it has been run on a
+PH18-73, with the numbers above.

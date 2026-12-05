@@ -366,9 +366,13 @@ pub fn is_logo_available() -> bool {
 /// the page needs, and never "where is it".
 ///
 /// This is a second light bar, not the one `hardware::light_bar` writes over
-/// WMI: that path needs facer's `/dev/acer-gkbbl-0` and a firmware that answers
-/// WMI method 20, and a PH18-73 has neither. The two never overlap on a machine
-/// measured here, so a caller can ask both and take whichever exists.
+/// WMI: that path needs a firmware that answers WMI method 20, which a PH18-73
+/// does not - and the two *do* coexist once this app's own `facer` module is
+/// loaded on that chassis, because the quirk creates `/dev/acer-gkbbl-0` there
+/// (measured 2026-12-05). So they are still asked independently and the answer
+/// to ask is the firmware's, not whether a node is present: a caller that
+/// treated the node as proof would send bar frames into a WMI interface this
+/// firmware ignores.
 pub fn is_ring_available() -> bool {
     find_hidraw(DeviceKind::Ring).is_some()
 }

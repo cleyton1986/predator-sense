@@ -315,10 +315,16 @@ pub fn is_available() -> bool {
 /// - the per-zone node (`/dev/acer-lightbar-0`) on a PH16-71,
 /// - facer's WMI node on the chassis named in [`LIGHT_BAR_MODELS`],
 /// - the USB "Infinity Ring" strip (`0d62:a21a`) on a chassis whose bar is a
-///   USB HID device instead: a PH18-73 has no `/dev/acer-gkbbl-0` at all
-///   (facer is not even loaded for it) and no WMI method 20 answer, and its
-///   bar is reached through `hardware::magic_rgb`. Measured on that chassis
-///   on 2026-12-04.
+///   USB HID device instead: on a PH18-73 the WMI probe answers no method 20
+///   light bar, so its bar is reached through `hardware::magic_rgb`.
+///
+///   The character node is *not* the discriminator, and this file used to say
+///   it was: with this app's own `facer` quirk module loaded (the PH18-73 entry
+///   added by `kernel/facer.c`), `/dev/acer-gkbbl-0` exists on that very
+///   chassis, and the transport probe still chooses `UsbStrip` - re-measured
+///   2026-12-05 with the module loaded, `--diagnose-lighting` reporting
+///   `/dev/acer-gkbbl-0` present while the bar stays the USB strip. So the
+///   question is what the firmware answers, never which nodes happen to exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Zones,
