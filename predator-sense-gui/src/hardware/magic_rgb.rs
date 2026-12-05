@@ -227,6 +227,45 @@ fn vendor_usage_page(kind: DeviceKind) -> u16 {
     }
 }
 
+/// Keyboards whose whole-panel colours live on a second HID interface. Only
+/// this product has been measured; every other keyboard keeps the
+/// single-interface sequence exactly as it was.
+const PANEL_SPLIT_KEYBOARD_PRODUCTS: &[u16] = &[0x867B];
+
+/// Whether a write needs the companion panel frames. Restricted to `Static`
+/// because that is the one mode whose interface-0 bytes were watched working
+/// on this chassis; for the other effects the mode byte on that interface has
+/// never been observed, and an unverified byte is worse than the WASD-only
+/// behaviour users can already work around.
+fn wants_panel_companion(product: u16, effect: KeyboardEffect) -> bool {
+    PANEL_SPLIT_KEYBOARD_PRODUCTS.contains(&product) && matches!(effect, KeyboardEffect::Static)
+}
+
+/// The node for `product`'s panel interface (usage page `0xFF02`'s sibling,
+/// `0xFF89`), if the chassis exposes one. `None` means "write what you were
+/// going to write", which is the behaviour on every keyboard that has no split.
+fn find_panel_node(class: &Path, dev: &Path, product: u16) -> Option<PathBuf> {
+    let entries = fs::read_dir(class).ok()?;
+    for entry in entries.flatten() {
+        let Ok(content) = fs::read_to_string(entry.path().join("device/uevent")) else {
+            continue;
+        };
+        let Some((vendor, found)) = parse_hid_id(&content) else {
+            continue;
+        };
+        if vendor != KEYBOARD_VENDOR || found != product {
+            continue;
+        }
+        let Ok(descriptor) = fs::read(entry.path().join("device/report_descriptor")) else {
+            continue;
+        };
+        if sunrex::descriptor_usage_page(&descriptor) == Some(sunrex::PANEL_USAGE_PAGE) {
+            return Some(dev.join(entry.file_name()));
+        }
+    }
+    None
+}
+
 fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
     find_in_class(Path::new("/sys/class/hidraw"), Path::new("/dev"), kind)
 }
@@ -586,7 +625,9 @@ pub fn set_keyboard_effect(
     green: u8,
     blue: u8,
 ) -> Result<(), String> {
-    let (file, path) = open(DeviceKind::Keyboard)?;
+    let (path, product) = find_hidraw_with_product(DeviceKind::Keyboard)
+        .ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
+    let file = open_node(DeviceKind::Keyboard, &path)?;
     let per_key_family = find_hidraw_direct_keyboard().is_some();
     if per_key_family {
         if let Some(frame) = direct_frame_for(effect, brightness_pct, (red, green, blue)) {
@@ -610,7 +651,20 @@ pub fn set_keyboard_effect(
         send_sequence(DeviceKind::Keyboard, &file, &path, &reports)?;
         std::thread::sleep(REPORT_GAP);
     }
-    send_sequence(DeviceKind::Keyboard, &file, &path, &reports)
+    send_sequence(DeviceKind::Keyboard, &file, &path, &reports)?;
+
+    // A split-interface keyboard needs the panel half as well: the sequence
+    // above goes to the `0xFF02` interface, which owns the headers, the
+    // brightness frame and the WASD zone - which is why only WASD changed
+    // colour on a PH18-73. The panel lives on the sibling interface.
+    if wants_panel_companion(product, effect) {
+        if let Some(panel) = find_panel_node(Path::new("/sys/class/hidraw"), Path::new("/dev"), product) {
+            let panel_file = open_node(DeviceKind::Keyboard, &panel)?;
+            let frames = sunrex::panel_static_frames((red, green, blue), brightness);
+            send_sequence(DeviceKind::Keyboard, &panel_file, &panel, &frames)?;
+        }
+    }
+    Ok(())
 }
 
 /// The two grammars a Darfon cover logo is known to be driven with.
@@ -836,6 +890,51 @@ mod tests {
         for effect in [KeyboardEffect::Breathing, KeyboardEffect::Wave, KeyboardEffect::Rainbow] {
             assert_eq!(direct_frame_for(effect, 100, (255, 0, 0)), None);
         }
+    }
+
+    #[test]
+    fn only_the_measured_keyboard_gets_the_panel_companion() {
+        assert!(wants_panel_companion(0x867B, KeyboardEffect::Static));
+        // Other products on this writer, and other effects on this product:
+        // the sequence stays as it was.
+        for product in [0x766Au16, 0x666A, 0x8635] {
+            assert!(!wants_panel_companion(product, KeyboardEffect::Static), "{product:#06x}");
+        }
+        for effect in [KeyboardEffect::Wave, KeyboardEffect::Snake, KeyboardEffect::Breathing] {
+            assert!(!wants_panel_companion(0x867B, effect), "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn the_panel_node_is_found_by_its_usage_page_not_by_being_first() {
+        // A planted `05af:867b` with four interfaces, where the vendor `0xFF02`
+        // one is listed first: the panel lookup must take the `0xFF89` node.
+        let root = std::env::temp_dir().join(format!("psense-panel-{}", std::process::id()));
+        let class = root.join("sys");
+        let dev = root.join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        let uevent = "HID_ID=0003:000005AF:0000867B\n";
+        // `05 01 09 06` etc. are irrelevant; the first Usage Page item is what
+        // `descriptor_usage_page` reads.
+        let vendor_descriptor: [u8; 4] = [0x06, 0x02, 0xFF, 0x0A];
+        let panel_descriptor: [u8; 4] = [0x06, 0x89, 0xFF, 0x0A];
+        for (name, descriptor) in [("hidraw0", vendor_descriptor), ("hidraw1", panel_descriptor)] {
+            let dir = class.join(name);
+            std::fs::create_dir_all(dir.join("device")).unwrap();
+            std::fs::write(dir.join("device/uevent"), uevent).unwrap();
+            std::fs::write(dir.join("device/report_descriptor"), descriptor).unwrap();
+        }
+        let found = find_panel_node(&class, &dev, 0x867B).expect("the panel interface");
+        assert_eq!(found, dev.join("hidraw1"));
+        // A keyboard with no panel interface resolves to None, so its writes
+        // stay exactly as they were.
+        std::fs::write(
+            class.join("hidraw1/device/report_descriptor"),
+            vendor_descriptor,
+        )
+        .unwrap();
+        assert_eq!(find_panel_node(&class, &dev, 0x867B), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

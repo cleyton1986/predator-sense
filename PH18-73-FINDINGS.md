@@ -937,14 +937,44 @@ look harmless there.
 `88 00 01 0a 32 00 00 00`, unchanged by any write, so a keyboard fix cannot be
 verified by reading the device the way the ring can.
 
-Left as a separate lane on purpose. Getting it right means deciding, from
-`SunrexUSBKeyboard.dll`'s `867b` class, which report belongs to which interface
-for each generation (the `766A`-`766E` family that this path also serves is
-already documented in the code as a different wire format), and it changes
-behaviour for every model that shares the keyboard writer - while the only
-remaining evidence source is someone's eyes on a keyboard. Named here with the
-working recipe's frames so that lane can start from the bytes rather than from
-a guess.
+What this branch now does, with the same product scoping as the logo (§15):
+`sunrex::panel_static_frames` builds the five frames the working controller on
+this machine sends to interface 0 -
+
+```
+00 14 01 00 R G B 00 ck     zone 1, sub-slot 0x00
+00 14 01 05 R G B 00 ck     zone 1, sub-slot 0x05
+00 14 01 00 R G B 00 ck     the recipe writes 0x00 twice
+00 08 05 01 05 <pct> 00 01 ck   effect, mode byte 0 = static
+00 08 00 01 05 <pct> 00 01 ck   that zone's own brightness
+```
+
+and `set_keyboard_effect` appends them to the interface-0 node (found by its
+descriptor's usage page `0xFF89`, not by being listed first) **only** for
+product `0x867B` and **only** for `Static`. Every other keyboard product, and
+this product's other effects, keep the previous single-interface sequence
+unchanged - the mode byte on interface 0 has never been observed for anything
+but static, and an unverified byte is worse than a known partial write.
+
+Two things worth noticing about those frames: they are **the same grammar the
+rear strip takes** (`14 <zone> <slot> R G B 00 ck`, `08 <sub> <zone> 05 <pct>
+<mode> 01 ck`, checksum `!sum`) - the controller that works on this chassis
+drives the Sunrex keyboard and both Darfon lights with one set of helpers, which
+is evidence the frame law is per-generation rather than per-vendor. And the
+`acer-rgb` source states plainly that **a byte-exact replay of the vendor's
+captured keyboard frames leaves this panel dark**, so these bytes come from what
+worked on the machine, not from the capture.
+
+What is *not* settled: whether the companion frames are necessary on hardware.
+From the side camera position only the near-left wedge of the board is in frame
+(§17) - and that wedge is where the WASD zone sits - so writing interface 3
+alone already recolours everything the camera can see, and interface 3 plus
+interface 0 looks the same. The two are distinguishable only from a photo that
+includes the right half of the board. Also probe hygiene: a hidraw class
+directory has its own `uevent` (just `MINOR=`); the `HID_ID=` line is at
+`device/uevent`. A lookup that reads the first one matches nothing and reports
+"no such interface" - which is how this probe failed twice before it wrote
+anything.
 
 ## 17. A webcam as the verification channel, and what it can and cannot settle
 
@@ -982,6 +1012,8 @@ What it settled:
 | logo, class layout, green vs off | **854 px changed, max delta +122**, mean on `(42,71,82)` vs off `(43,62,82)` - green channel up; the logo ROI reads green-dominant `(13,49,34)` |
 | logo, keyboard layout, green vs off | 323 px, max +63, and the lit pixels stay **red-dominant `(85,27,33)`** - i.e. it responds to *brightness*, not to the colour asked for |
 | ring (`0d62:a21a`), every encoding and colour, 4x interleave | **no signal above noise** (125 px, max +47 against min -52 - symmetric, which is the signature of noise, not of a light) |
+| keyboard, interface-3 write alone vs the two-interface recipe, both red | **the crops look identical** (`evidence/kb-a.jpg`, `kb-b.jpg`) - but only the near-left wedge of the board is in frame, and that is where the WASD zone sits, so this cannot decide the split (§16) |
+| keyboard, interface-3 alone, red / green / blue | all three recolour the visible wedge (718 R-dominant / 1,279 G / 6,556 B px), so the interface-3 colour frame does reach part of the panel |
 
 That last row is **not** a finding that the ring writes fail: the ring's stored
 report after each write is exactly the frame sent (`00 08 05 02 01 64 01 00 ee`
@@ -991,5 +1023,7 @@ position the camera sees the keyboard, the lid logo edge-on (the green streak
 near x=700), a small blue patch upper-left and two status LEDs; the rear edge
 where the ring sits is on the far side of the hinge. So the honest statement is
 **"the ring is out of this frame", and a ring claim needs the camera aimed at
-the rear edge**. Anything asserted about ring appearance without that is
+the rear edge**. The same position limit applies to the keyboard: the side view
+stops at the middle of the board, so any claim about the rest of the keys needs a
+photo from above and to the right. Anything asserted about ring appearance without that is
 asserted on acceptance alone, which §4 already showed is not appearance.

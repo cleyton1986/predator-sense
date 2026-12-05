@@ -105,6 +105,67 @@ pub fn descriptor_usage_page(descriptor: &[u8]) -> Option<u16> {
 }
 
 /// Scales the 0-100 % the app uses to the driver's 0..=0x32.
+/// Usage page of the HID interface that carries this keyboard's **panel**
+/// colours. It is not the collection the app writes today: on the PH18-73's
+/// `05af:867b` the `0xFF02` vendor interface (the fourth of four) takes the
+/// transaction headers, the `88 <percent>` brightness frame and the WASD zone,
+/// while the whole-panel colours live on the `0xFF89` interface. Sending the
+/// pipeline to `0xFF02` alone is exactly the symptom "only WASD changes"
+/// (`PH18-73-FINDINGS.md` §16).
+pub const PANEL_USAGE_PAGE: u16 = 0xFF89;
+
+/// The static-colour frames the panel interface needs, as complete wire reports
+/// (report ID `00` included, checksum last) — the five frames the keyboard
+/// controller on that chassis sends to interface 0 for one held colour:
+///
+/// ```text
+/// 00 14 01 00 R G B 00 ck     zone 1, sub-slot 0x00
+/// 00 14 01 05 R G B 00 ck     zone 1, sub-slot 0x05
+/// 00 14 01 00 R G B 00 ck     0x00 again (the recipe writes it twice)
+/// 00 08 05 01 05 <pct> 00 01 ck   effect: mode 0 = static
+/// 00 08 00 01 05 <pct> 00 01 ck   that zone's own brightness
+/// ```
+///
+/// These are byte-for-byte the grammar `darfon` documents for the rear strip —
+/// same `14 <zone> <slot> R G B 00 ck`, same `08 <sub> <zone> 05 <percent>
+/// <mode> 01 ck`, same `!sum` checksum — which is why the controller that works
+/// on this machine drives the Sunrex keyboard and the two Darfon lights through
+/// one set of frame helpers. Note also that a byte-exact replay of the vendor's
+/// *captured* keyboard frames leaves this panel dark (the recipe says so, and it
+/// is why these bytes come from what worked, not from the capture).
+pub fn panel_static_frames(color: (u8, u8, u8), brightness_pct: u8) -> [[u8; FEATURE_REPORT_LEN]; 5] {
+    let (red, green, blue) = color;
+    let percent = brightness_pct.min(100);
+    let colour = |slot: u8| {
+        let head = [0x14u8, 0x01, slot, red, green, blue, 0x00];
+        sealed(head)
+    };
+    let mode = |sub: u8| {
+        let head = [0x08u8, sub, 0x01, 0x05, percent, 0x00, 0x01];
+        sealed(head)
+    };
+    [
+        colour(0x00),
+        colour(0x05),
+        colour(0x00),
+        mode(0x05),
+        mode(0x00),
+    ]
+}
+
+/// One frame's wire form: report ID `00`, the seven content bytes, then the
+/// checksum at index 8 — the same `!sum` rule the rest of this generation uses.
+fn sealed(head: [u8; 7]) -> [u8; FEATURE_REPORT_LEN] {
+    let mut report = [0u8; FEATURE_REPORT_LEN];
+    report[1..8].copy_from_slice(&head);
+    report[8] = !head.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+    report
+}
+
+/// The static-colour frames the **vendor** interface takes, unchanged from the
+/// keyboard sequence this project already shipped: headers, brightness, WASD
+/// zone. Kept as a comment-anchor because the panel frames above are additive -
+/// a split-interface keyboard needs both halves, in either order.
 pub fn brightness_byte(brightness_pct: u8) -> u8 {
     ((u16::from(brightness_pct.min(100)) * u16::from(BRIGHTNESS_MAX)) / 100) as u8
 }
@@ -198,6 +259,38 @@ pub fn send<E>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_panel_frames_are_the_grammar_the_working_controller_sends() {
+        // Bytes from `acer-rgb kb` on a PH18-73, colour cyan as the vendor
+        // capture spells it (00 ae c7) and brightness 100.
+        let frames = panel_static_frames((0x00, 0xAE, 0xC7), 100);
+        // Checksums hand-computed here (0x14+0x01+0x00+0x00+0xAE+0xC7 = 0x18A
+        // -> !0x8A = 0x75) rather than copied from the recipe's own helper.
+        assert_eq!(frames[0], [0x00, 0x14, 0x01, 0x00, 0x00, 0xAE, 0xC7, 0x00, 0x75]);
+        assert_eq!(frames[1], [0x00, 0x14, 0x01, 0x05, 0x00, 0xAE, 0xC7, 0x00, 0x70]);
+        assert_eq!(frames[2], frames[0], "the recipe writes sub-slot 0x00 twice");
+        assert_eq!(frames[3], [0x00, 0x08, 0x05, 0x01, 0x05, 0x64, 0x00, 0x01, 0x87]);
+        assert_eq!(frames[4], [0x00, 0x08, 0x00, 0x01, 0x05, 0x64, 0x00, 0x01, 0x8C]);
+    }
+
+    #[test]
+    fn the_panel_frames_carry_their_colour_and_percent_in_the_same_slots_as_the_strip() {
+        // If these two grammars ever drift apart the shared helper is wrong
+        // for one of them; the equality is the claim, not an accident.
+        let frames = panel_static_frames((0xFF, 0x00, 0x00), 42);
+        assert_eq!(&frames[0][4..7], &[0xFF, 0x00, 0x00]);
+        assert_eq!(frames[3][5], 42);
+        assert_eq!(frames[4][5], 42);
+        // The strip's own `14 <zone> <slot> R G B 00 ck` for the same zone,
+        // slot and colour — transcribed here so the comparison does not make
+        // one module depend on the other.
+        let strip_head = [0x14u8, 0x01, 0x00, 0xFF, 0x00, 0x00, 0x00];
+        let strip_ck = !strip_head.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        let strip: [u8; 8] = [strip_head[0], strip_head[1], strip_head[2], strip_head[3],
+                              strip_head[4], strip_head[5], strip_head[6], strip_ck];
+        assert_eq!(&frames[0][1..], &strip[..], "same frame, panel interface");
+    }
+
     use super::*;
 
     #[test]
