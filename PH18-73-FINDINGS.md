@@ -1466,3 +1466,29 @@ strip and hand rest, and the rear bar is a different chip. Now the report names
 rear-bar node only where it is bar-capable, and adds a line when the rear bar and
 the logo share a node, so the repeated `/dev/hidrawN` reads as a fact about the
 chip rather than a bug in the report.
+
+## 25. The vendor captures' keyboard zones are not this keyboard's (2026-12-05 15:5x)
+
+A lead from `kb-frames.py` over the official app's own captures: its keyboard
+traffic addresses **zone `0x33`** (panel) and **`0x4F`** (WASD) with **mode `0x08`**
+in the slot my grammar uses — `08 02 33 05 32 08 01`, `08 02 4f 05 32 08 01` — and
+§19's "no `MAG_*` code animates this keyboard" sweep had written mode bytes to
+**zone `0x01`**. If the device's animation zones were `0x33`/`0x4F`, §19 would be a
+null at an unaddressed zone, exactly the §23 error class.
+
+It is not. `kb-where.py` ran three arms against the dark reference and clustered the
+response:
+
+| arm | frames | response |
+|---|---|---|
+| 1 — what this lane sends | `14 00 00 ff ff ff 00` + `08 02 01 0a 64 00 00` + `08 02 01 05 64 00 01` | **21,432 px**, clusters at x 480-639 y 360-479 — the keyboard deck |
+| 2 — the vendor's zone | `08 02 33 0a 64 00 00` + `08 02 33 05 64 08 01` | 4,241 px, largest cluster **168 px** at x 884-957, off the board |
+| 3 — same, after the capture's opening handshake | `b1 00 …`, `88 00 …`, `08 02 00 00 …` first | 3,942 px, largest 175 px, still not the deck |
+
+So on this chassis the panel zone is `0x01` — the zone §19 used — and the captures'
+`0x33`/`0x4F` frames do nothing here (the handshake does not unlock them either).
+Those numbers belong to another keyboard class or to the app's own preset indexing;
+§19's conclusion — mode bytes on this keyboard select state, including dark, and no
+mode was seen moving — stands on correct addressing. The scattered few-hundred-pixel
+"responses" in arms 2 and 3 are scene drift, which is why the ROI/cluster gate is
+what makes a null here meaningful at all.
