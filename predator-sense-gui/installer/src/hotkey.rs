@@ -582,12 +582,16 @@ pub(crate) fn run() -> AppResult {
             match read_input_event(&mut devices[index].1) {
                 Ok(event)
                     if event.type_ == hardware::INPUT_EVENT_KEY
-                        && event.code == hardware::PREDATOR_KEY_CODE
-                        && event.value == hardware::INPUT_VALUE_PRESS =>
+                        && event.value == hardware::INPUT_VALUE_PRESS
+                        && predator_key_code_matches(
+                            event.code,
+                            predator_sense_protocol::dmi::product_name(),
+                            || is_internal_keyboard(&devices[index].0),
+                        ) =>
                 {
                     logger.debug(format!(
                         "Keycode {} em {}",
-                        hardware::PREDATOR_KEY_CODE,
+                        event.code,
                         devices[index].0.display()
                     ));
                     if last_activation.elapsed() > Duration::from_secs(timing::HOTKEY_DEBOUNCE_SECS)
@@ -1443,6 +1447,37 @@ fn parse_keyboard_devices(contents: &str) -> Vec<String> {
     handlers
 }
 
+/// Match the standard PredatorSense key or a verified chassis-specific
+/// alternative from the laptop's internal keyboard.
+fn predator_key_code_matches(
+    code: u16,
+    product_name: &str,
+    is_internal_keyboard: impl FnOnce() -> bool,
+) -> bool {
+    code == hardware::PREDATOR_KEY_CODE
+        || (code == hardware::PHN16_72_PREDATOR_KEY_CODE
+            && predator_sense_protocol::dmi::matches_model(
+                product_name,
+                &["PHN16-72"],
+            )
+            && is_internal_keyboard())
+}
+
+fn is_internal_keyboard(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| {
+            fs::read_to_string(
+                Path::new("/sys/class/input")
+                    .join(name)
+                    .join("device/name"),
+            )
+            .ok()
+        })
+        .is_some_and(|name| {
+            name.trim() == "AT Translated Set 2 keyboard"
+        })
+}
+
 fn read_input_event(file: &mut File) -> std::io::Result<libc::input_event> {
     let mut event = MaybeUninit::<libc::input_event>::zeroed();
     // SAFETY: the byte slice covers the initialized allocation for input_event exactly. read_exact
@@ -2130,6 +2165,65 @@ fn resumed_since(previous: f64, current: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_predator_key_remains_supported() {
+        for model in [
+            "Predator PHN16-72",
+            "Predator PH16-71",
+            "Predator PH315-54",
+            "",
+        ] {
+            assert!(predator_key_code_matches(
+                hardware::PREDATOR_KEY_CODE,
+                model,
+                || panic!("standard key must not require a device lookup"),
+            ));
+        }
+    }
+
+    #[test]
+    fn phn16_72_predator_key_requires_the_internal_keyboard() {
+        assert!(predator_key_code_matches(
+            hardware::PHN16_72_PREDATOR_KEY_CODE,
+            "Predator PHN16-72",
+            || true,
+        ));
+
+        assert!(!predator_key_code_matches(
+            hardware::PHN16_72_PREDATOR_KEY_CODE,
+            "Predator PHN16-72",
+            || false,
+        ));
+    }
+
+    #[test]
+    fn phn16_72_predator_key_does_not_match_other_models() {
+        for model in [
+            "Predator PHN16-71",
+            "Predator PHN16-73",
+            "Predator PH16-71",
+            "Predator PHN16-72X",
+            "",
+        ] {
+            assert!(!predator_key_code_matches(
+                hardware::PHN16_72_PREDATOR_KEY_CODE,
+                model,
+                || panic!("unmatched model must not require a device lookup"),
+            ));
+        }
+    }
+
+    #[test]
+    fn unrelated_keycodes_do_not_activate_predator_sense() {
+        for code in [0, 30, 57, 149, 424, 426] {
+            assert!(!predator_key_code_matches(
+                code,
+                "Predator PHN16-72",
+                || panic!("unrelated key must not require a device lookup"),
+            ));
+        }
+    }
 
     /// `HID_ID` zero-pads to 8 hex digits, but a hand-written override is not
     /// going to, and neither format should be the one that silently fails.
