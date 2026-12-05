@@ -1492,3 +1492,52 @@ Those numbers belong to another keyboard class or to the app's own preset indexi
 mode was seen moving — stands on correct addressing. The scattered few-hundred-pixel
 "responses" in arms 2 and 3 are scene drift, which is why the ROI/cluster gate is
 what makes a null here meaningful at all.
+
+## 26. The EC controller, read on the machine (2026-12-05 16:2x-16:4x, `--probe` as root)
+
+The EC node was unreachable as the desktop user, and the reason is **not** a
+missing rule: the lane's udev rule is already installed
+(`/etc/udev/rules.d/99-predator-hid-rgb.rules`:
+`SUBSYSTEM=="hidraw", KERNELS=="0018:0CF2:5130.*", MODE="0660", GROUP="input"`),
+but `/etc/udev/rules.d/71-asense-hid.rules` — from the ASense lane — runs earlier
+and **strongly assigns** the same node:
+
+```
+SUBSYSTEM=="hidraw", ATTRS{modalias}=="hid:b0018g*v00000CF2p00005130",
+    TAG-="uaccess", OWNER:="root", GROUP:="root", MODE:="0600"
+```
+
+A `:=` assignment cannot be changed by any later rule, and stripping the
+`uaccess` tag removes the logind ACL fallback. So the node is
+`crw------- root root` by that policy, and no amount of adding our rule again
+changes it. What was actually needed to *see* the device was a read as root,
+which `--diagnose-lighting --probe` does (it opens read-only and writes nothing).
+
+**What the EC is on this chassis** (`/dev/hidraw14`, `0018:00000CF2:00005130`,
+`ENEK5130:00`, descriptor 1,202 B):
+
+- Its top-level usage pages are `0xFF59` and `0xFF5A`; the `0xFF5A` collection is
+  the one the official lighting libraries accept (`ec_lighting::USAGE_PAGE`).
+- It exposes **Feature reports only** — 22 report ids, no input or output
+  reports — in three identical families (`0x01-0x06`, `0x07-0x0C`, `0x0D-0x12`,
+  sizes 22/2/28/50/9/1) plus `0xA1` (4), `0xA2` (1), `0xA3` (11), `0xA4` (10).
+  Two independent descriptor walks (the app's own probe and a separate parser
+  written for this note) agree on that inventory.
+- `GET_REPORT` is answered for `0x01, 0x03, 0x07, 0x09, 0x0D, 0x0F, 0xA1` and for
+  **no other id, at any buffer size 2..64** — a sweep, after both a size and a
+  size+1 read had failed. So the other fifteen ids are refused by the device, not
+  mis-sized by the caller. (The first sweep's "only 21 of 22 bytes usable" was an
+  artifact of asking for one byte too many: at the declared size the reply is
+  `[id, value]`.)
+- `A1`, the target list the official app reads (`ec_lighting::REPORT_TARGET_LIST`),
+  returns `01 65` — one target, id `0x65`, which the vendor's own table calls
+  **`ModeKeyLED`** (`ec_lighting::target_name`).
+
+**Consequence for #106, and it narrows the work:** on this chassis the EC is *not*
+another route to the lights in question — it advertises only the mode-key LED.
+The front strip and hand rest are `0d62:a21a` zone `0x01`, the rear bar and the
+cover logo are `0d62:a01a` (§21, §23). The EC lane, if it is ever built, is about
+the mode-key light (and `0x64 TurboKeyLED` is in the vendor table but not
+advertised here), and it needs either the app's existing root helper or a change
+to ASense's rule — the latter being a policy call for the owner, not something to
+do quietly on the way past.
