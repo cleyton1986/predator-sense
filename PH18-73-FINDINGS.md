@@ -1690,3 +1690,59 @@ After the reboot (`uptime -s 2026-12-05 17:35:31`):
   answers. Reads succeed consistently afterwards (three back-to-back reads returned
   `performance`), so any consumer, this app included, has to tolerate a failed early
   read rather than treat it as absence of support.
+
+## 30. The keyboard's zones, re-measured with a camera that is actually on the deck (2026-12-05 17:5x-18:2x, mid's webcam, manual exposure)
+
+**Instrument, before any of it means anything.** One capture in the WASD hunt
+(`evidence/tool-wasd-blue.jpg`) was taken through the **notebook's own** `/dev/video0`,
+which is the lid camera facing the user: it images the room, not the machine. That photo
+and anything read out of it are void. The lane's other webcam numbers were taken on mid's
+camera all along — what changed is that the owner has now pointed it at the deck, where it
+gives a clean positive control: the panel write lights **33,199 px** with a red signature,
+and a later blue write **19,925 px** at band mean RGB `(0,0,21)`. Exposure is now manual
+(`auto_exposure=1`, `exposure_time_absolute=900`, `white_balance_automatic=0`).
+
+All frames below are the app's own byte shapes on the `0xFF02` interface: report ID 0 plus
+8 content bytes, `~sum` checksum, 20 ms between frames.
+
+1. **The app's Static write lights the whole visible deck.** Headers `B1`, `08 02 00`;
+   `08 02 01 0A 64`; effect `08 02 41 0A 64 00 00`; colour `14 00 00 ff ff ff 00` →
+   **29,128 px**, x 406-717 y 282-518.
+2. **Zone census from a dark deck.** `01` = 40,017 px, `02` = 35,177 px; `03 10 20 33 40 4E 4F 64`
+   = 9-186 px each. Zeroing zone `01` from a lit deck takes away **29,142 px** — i.e. zone 01
+   *is* the board.
+3. **Zone `4F` is not the WASD block here.** Adding its brightness, effect and colour to an
+   already-lit deck changed 838 px; zeroing it removed 634 px; and inside the window where
+   WASD physically sits (x 450-580, y 340-430) mean luminance moved **+0.3** (587 of 11,700 px).
+   That is noise. §25's finding that the vendor captures' per-key zones do not apply extends
+   to `4F`.
+4. **A slot sweep that latched, recorded as a failed design.** The colour-slot census
+   (`14 00 <slot>`) reported the same 73,967 px for all fifteen slots — the first write stayed
+   and the clears never proved darkness, so that run says nothing about slots. Two independent
+   runs did show slot `0x01` producing **no measurable region**, so §16's
+   "`0x01` = the WASD zone" is **withdrawn as a measurement**. The code does not change: with
+   slot `0x00` the whole deck recolours (1 above), and that is what the panel needs.
+   The rule this encodes: an arm has to verify its own dark baseline before its count means
+   anything.
+5. **The Sunrex per-key Direct frame is not what this app sends for `867B`.**
+   `is_direct_keyboard` accepts `0x766A..=0x766E` only, so this keyboard takes the
+   feature-frame path — a hypothesis of mine while reading `set_keyboard_effect`, refuted by
+   the gate. Reproduced at byte level anyway: slots 0..101 red = 8,371 px; filling 102..125
+   adds 2,321 px of scattered keys; painting the tail blue moves 4,352 px, also scattered.
+6. **The WMI four-zone path answers and does nothing.** `/dev/acer-gkbbl-static-0` and
+   `/dev/acer-gkbbl-0` (both 0666, created by this branch's quirk) accepted four
+   `[zone, R, G, B]` writes and a mode-0 dynamic payload; `facer`'s own log shows
+   **`status=AE_OK` for both methods on every call**, and the deck stayed dark — band mean
+   RGB `(0,0,0)` — while the very next USB write lit 19,925 px on the same camera. So the
+   README's "the gaming-keyboard method is known to answer here" is a statement about the
+   *read*; the write is measured now, and it is dark.
+
+**Still open, stated plainly.** The owner sees the WASD block stay dark under the app while
+the rest of the board follows. On this bench no USB write (zones `00/01/02/33/4E/4F/64`,
+slots `00-0D/10`, the `13` special) and no WMI write produces a WASD-only region, and none
+makes those four keys change — while the app's own Static frame measurably covers the area
+where they sit. Two candidates are left: the four keys belong to the `magkey` lighting
+function the official capability file lists for this model, whose transport is untraced; or
+the state he saw was left behind by earlier probe writes, which did address `4F` with
+brightness 0 and mode `0x40`. The next step is an eye verdict on a known state, not another
+sweep.
