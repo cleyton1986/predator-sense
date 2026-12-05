@@ -1558,6 +1558,7 @@ impl Installer {
             "[Unit]\n\
              Description={}\n\
              After=graphical-session.target\n\
+             PartOf=graphical-session.target\n\
              StartLimitIntervalSec={}\n\
              StartLimitBurst={}\n\n\
              [Service]\n\
@@ -1565,7 +1566,7 @@ impl Installer {
              Restart=on-failure\n\
              RestartSec={}\n\n\
              [Install]\n\
-             WantedBy=default.target\n",
+             WantedBy=xdg-desktop-autostart.target\n",
             service::HOTKEY_DESCRIPTION,
             timing::SERVICE_START_LIMIT_INTERVAL_SECS,
             timing::SERVICE_START_LIMIT_BURST,
