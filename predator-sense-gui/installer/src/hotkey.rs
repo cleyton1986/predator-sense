@@ -127,6 +127,12 @@ struct SavedLightBar {
     green: u8,
     #[serde(default)]
     blue: u8,
+    /// Which of the two USB bars the state addresses: 0 both, 1 front strip and
+    /// hand rest, 2 the rear bar (`hardware::light_bar::strip_select`). The
+    /// replay has to send to the same node the page wrote, or a user who chose
+    /// one bar would get both back after every resume.
+    #[serde(default)]
+    strip_select: u8,
 }
 
 /// The fields of the GUI's `MagicRgbKeyboardState` the replay needs. The
@@ -2252,6 +2258,35 @@ fn find_darfon_chip(chip: darfon::StripChip) -> Option<PathBuf> {
     nodes.into_iter().next()
 }
 
+/// Which bar a saved `strip_select` number addresses. The GUI and the replay
+/// must agree: a user who chose "rear" and woke the machine to find both bars
+/// lit has been told the choice works.
+fn saved_strip_light(select: u8) -> darfon::StripLight {
+    match select {
+        1 => darfon::StripLight::FrontStrip,
+        2 => darfon::StripLight::RearBar,
+        _ => darfon::StripLight::All,
+    }
+}
+
+#[cfg(test)]
+mod strip_light_tests {
+    use super::*;
+
+    #[test]
+    fn the_replayed_bar_is_the_one_the_page_saved() {
+        // The numbers are `hardware::light_bar`'s: 0 both, 1 front, 2 rear.
+        assert_eq!(saved_strip_light(0), darfon::StripLight::All);
+        assert_eq!(saved_strip_light(1), darfon::StripLight::FrontStrip);
+        assert_eq!(saved_strip_light(2), darfon::StripLight::RearBar);
+        assert_eq!(
+            saved_strip_light(9),
+            darfon::StripLight::All,
+            "a number from a newer build addresses both, as every older config did"
+        );
+    }
+}
+
 /// One strip setting on the wire: the reports of [`darfon::strip_command`],
 /// each behind the report ID the kernel wants, spaced as the keyboard's
 /// sequences are, and each group sent to the node of the chip it belongs to.
@@ -2263,11 +2298,12 @@ fn find_darfon_chip(chip: darfon::StripChip) -> Option<PathBuf> {
 /// chip with no node is skipped rather than fatal: the replay has to work on a
 /// chassis that carries only one of the two.
 fn send_strip_frames(
+    light: darfon::StripLight,
     effect: darfon::StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> AppResult<Vec<PathBuf>> {
-    let writes = darfon::strip_command(darfon::StripLight::All, effect, brightness, color);
+    let writes = darfon::strip_command(light, effect, brightness, color);
     let mut written = Vec::new();
     let mut last_error = None;
     for write in writes {
@@ -2330,12 +2366,13 @@ fn reapply_darfon_strip(config_path: &Path, logger: &mut Logger) {
         return;
     }
     let color = (saved.red, saved.green, saved.blue);
+    let light = saved_strip_light(saved.strip_select);
     let mut last_error = None;
     for delay in timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS {
         if delay != 0 {
             std::thread::sleep(Duration::from_secs(delay));
         }
-        match send_strip_frames(effect, saved.brightness, color) {
+        match send_strip_frames(light, effect, saved.brightness, color) {
             Ok(nodes) => {
                 logger.info(format!(
                     "Faixa restaurada ({}) via {}",

@@ -373,6 +373,13 @@ pub fn is_ring_available() -> bool {
     find_hidraw(DeviceKind::Ring).is_some()
 }
 
+/// Whether a node exists for one of the two Darfon strip chips. This is the
+/// lookup `set_strip` performs per group, exposed so the page can ask whether a
+/// chassis has two bars to choose between before offering the choice.
+pub fn is_strip_chip_present(chip: darfon::StripChip) -> bool {
+    find_hidraw(chip_device(chip)).is_some()
+}
+
 /// Which node the app would actually write for each device kind, as the
 /// diagnostics report shows it. Sysfs only: nothing is opened here.
 pub fn keyboard_node() -> Option<PathBuf> {

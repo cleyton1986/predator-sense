@@ -36,6 +36,12 @@ const TAIL_MARKER: u8 = 0x03;
 /// `speed_min 1, speed_max 5`); the firmware accepts a full byte.
 pub const SPEED_MIN: u8 = 1;
 pub const SPEED_MAX: u8 = 5;
+
+/// Which of the two USB bars a strip setting addresses. See
+/// [`LightBarState::strip_select`].
+pub const STRIP_BOTH: u8 = 0;
+pub const STRIP_FRONT: u8 = 1;
+pub const STRIP_REAR: u8 = 2;
 /// Brightness is a percentage in the official app's capture (`0..100`).
 pub const BRIGHTNESS_MAX: u8 = 100;
 
@@ -200,6 +206,15 @@ pub struct LightBarState {
     pub mode: LightBarMode,
     pub speed: u8,
     pub brightness: u8,
+
+    /// Which of the two USB bars a strip setting addresses: [`STRIP_BOTH`] (the
+    /// default, and the only behaviour before §23 separated the chips),
+    /// [`STRIP_FRONT`] or [`STRIP_REAR`]. A number rather than an enum because a
+    /// hand-edited config must not fail the whole parse - the same reason
+    /// [`LightBarState::zones`] holds numbers.
+    #[serde(default)]
+    pub strip_select: u8,
+
     pub red: u8,
     pub green: u8,
     pub blue: u8,
@@ -230,6 +245,7 @@ impl Default for LightBarState {
             mode: LightBarMode::Breathing,
             speed: 3,
             brightness: BRIGHTNESS_MAX,
+            strip_select: STRIP_BOTH,
             red: 0,
             green: 174,
             blue: 199,
@@ -380,18 +396,31 @@ impl LightBarMode {
         }
     }
 
-    fn strip_light_for(_state: &LightBarState) -> predator_sense_protocol::darfon::StripLight {
-        Self::strip_light()
+    fn strip_light_for(state: &LightBarState) -> predator_sense_protocol::darfon::StripLight {
+        match state.strip_select {
+            STRIP_FRONT => predator_sense_protocol::darfon::StripLight::FrontStrip,
+            STRIP_REAR => predator_sense_protocol::darfon::StripLight::RearBar,
+            _ => predator_sense_protocol::darfon::StripLight::All,
+        }
     }
 
-    /// The light a strip setting is addressed to on this chassis. The page has
-    /// one bar control today, so both physical lights move together; the zones
-    /// are split in the protocol so a second control needs only a different
-    /// value here (`PH18-73-FINDINGS.md` §21: zone `0x01` is the front strip
-    /// and hand rest, and it is measured to follow its own writes).
+    /// The light a strip setting is addressed to. `0` is both - what every
+    /// chassis did before the two bars were found to sit on two different chips
+    /// (`PH18-73-FINDINGS.md` §23) - `1` the front strip and hand rest (zone
+    /// `0x01` of the strip chip, §21), `2` the bar along the rear edge (zone
+    /// `0x5D` of the logo chip, §23). A chassis that answers on one chip ignores
+    /// the choice, because there is nothing else to address.
     pub fn strip_light() -> predator_sense_protocol::darfon::StripLight {
         predator_sense_protocol::darfon::StripLight::All
     }
+
+}
+
+/// Whether this machine has a Darfon node for both bars, which is what makes
+/// the choice worth showing at all.
+pub fn strip_has_two_chips() -> bool {
+    crate::hardware::magic_rgb::is_strip_chip_present(predator_sense_protocol::darfon::StripChip::Strip)
+        && crate::hardware::magic_rgb::is_strip_chip_present(predator_sense_protocol::darfon::StripChip::Logo)
 }
 
 fn frame(state: &LightBarState) -> [u8; 16] {
@@ -994,6 +1023,30 @@ mod tests {
             blank_state(off, Transport::UsbStrip)
         );
         assert_eq!(blank_state(saved, Transport::Wmi).mode, LightBarMode::Wave);
+    }
+
+    #[test]
+    fn the_pages_bar_choice_addresses_the_chip_the_measurement_named() {
+        use predator_sense_protocol::darfon::{StripChip, StripLight};
+        let state = |select: u8| LightBarState {
+            strip_select: select,
+            ..LightBarState::default()
+        };
+        assert_eq!(
+            LightBarMode::strip_light_for(&state(STRIP_FRONT)).addresses(),
+            &[(StripChip::Strip, 0x01)][..],
+            "the front strip and hand rest: strip chip, zone 01 (findings §21)"
+        );
+        assert_eq!(
+            LightBarMode::strip_light_for(&state(STRIP_REAR)).addresses(),
+            &[(StripChip::Logo, 0x5D)][..],
+            "the rear bar: logo chip, whole-bar selector (§23)"
+        );
+        assert_eq!(
+            LightBarMode::strip_light_for(&state(77)),
+            StripLight::All,
+            "a number this build did not write addresses both bars, as it always did"
+        );
     }
 
     #[test]

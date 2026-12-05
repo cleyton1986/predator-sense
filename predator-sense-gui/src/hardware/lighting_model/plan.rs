@@ -554,6 +554,7 @@ fn bar_state(look: &LightLook, brightness: u8) -> Option<LightBarState> {
         _ => None,
     };
     Some(LightBarState {
+        strip_select: crate::hardware::light_bar::STRIP_BOTH,
         mode: bar_mode(effect)?,
         speed: speed.round().clamp(0.0, 5.0) as u8,
         brightness,
@@ -931,6 +932,7 @@ mod tests {
         assert_eq!(
             p.light_bar,
             Some(LightBarState {
+                strip_select: crate::hardware::light_bar::STRIP_BOTH,
                 mode: LightBarMode::Static,
                 speed: 0,
                 brightness: 40,
