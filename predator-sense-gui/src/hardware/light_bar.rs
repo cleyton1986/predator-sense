@@ -1119,8 +1119,8 @@ mod tests {
         );
         assert_eq!(
             LightBarMode::strip_light_for(&state(STRIP_REAR)).addresses(),
-            &[(StripChip::Logo, 0x5D)][..],
-            "the rear bar: logo chip, whole-bar selector (§23)"
+            &[(StripChip::Logo, 0x01)][..],
+            "the rear bar: logo chip, its lamp zone - 0x5D is an effect selector that rainbows and ignores the colour (§34, superseding §23's reading)"
         );
         assert_eq!(
             LightBarMode::strip_light_for(&state(77)),

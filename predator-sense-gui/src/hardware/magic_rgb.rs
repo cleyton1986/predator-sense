@@ -1538,8 +1538,8 @@ mod tests {
         );
         assert_eq!(
             groups[1].1[3],
-            [0x00, 0x08, 0x05, 0x5d, 0x05, 0x00, 0x40, 0x01, 0x4F],
-            "rear bar: only the whole-bar selector answers on the logo chip"
+            [0x00, 0x08, 0x05, 0x01, 0x05, 0x00, 0x40, 0x01, 0xAB],
+            "rear bar: the logo chip's LAMP zone - at 0x5D an effect frame starts a rainbow that ignores the colour (findings §34)"
         );
     }
 

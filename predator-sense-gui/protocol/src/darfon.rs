@@ -145,6 +145,38 @@ pub fn colour_frame(zone: u8, slot: u8, red: u8, green: u8, blue: u8) -> [u8; FE
     sealed([0x14, zone, slot, red, green, blue, 0x00])
 }
 
+/// The mode byte the chip **whose lamps are being written** understands.
+///
+/// Measured on a PH18-73 (findings §34), scoring each write on the rear strip
+/// itself: an effect report at the whole-bar selector `0x5D` starts a running
+/// rainbow whatever mode byte it carries - `0x00` and `0x01` both gave ~186 deg of
+/// hue spread along the bar and ignored the colour written with it - while the same
+/// report at the lamp zone `0x01` with mode `0x01` held one colour (hue 240, 19 deg
+/// of spread) and `0x40` went dark. So the two chips number their effects
+/// differently, and a frame built from one chip's table is a defect on the other.
+pub fn lamp_mode_id(chip: StripChip, effect: StripEffect) -> u8 {
+    match chip {
+        StripChip::Strip => effect.wire_id(),
+        // On the logo chip only `Static` and `Off` are delivered to the lamps; the
+        // animated bytes live behind the `0x5D` effect selector, which takes the
+        // whole group (bar and logo) into an effect that ignores the colour.
+        StripChip::Logo => match effect {
+            StripEffect::Off => 0x40,
+            _ => 0x01,
+        },
+    }
+}
+
+/// [`effect_frame`] with the mode byte chosen by [`lamp_mode_id`].
+pub fn effect_frame_mode(zone: u8, brightness: u8, mode: u8) -> [u8; FEATURE_LEN] {
+    sealed([0x08, 0x05, zone, ZONE_SLOT, brightness.min(100), mode, 0x01])
+}
+
+/// [`zone_brightness_frame`] with the mode byte chosen by [`lamp_mode_id`].
+pub fn zone_brightness_frame_mode(zone: u8, percent: u8, mode: u8) -> [u8; FEATURE_LEN] {
+    sealed([0x08, 0x00, zone, ZONE_SLOT, percent.min(100), mode, 0x01])
+}
+
 /// The strip's colour slot, as the vendor capture carries it.
 pub const COLOUR_SLOT: u8 = 0x05;
 
@@ -342,10 +374,10 @@ impl StripLight {
     pub fn addresses(self) -> &'static [(StripChip, u8)] {
         match self {
             Self::FrontStrip => &[(StripChip::Strip, 0x01)],
-            Self::RearBar => &[(StripChip::Logo, WHOLE_BAR)],
+            Self::RearBar => &[(StripChip::Logo, LAMP_ZONE)],
             Self::All => &[
                 (StripChip::Strip, 0x01),
-                (StripChip::Logo, WHOLE_BAR),
+                (StripChip::Logo, LAMP_ZONE),
             ],
         }
     }
@@ -361,7 +393,20 @@ pub const STRIP_SELECT_REAR: u8 = 2;
 /// The selector the vendor's own captured frames use for "every segment of this
 /// chip's bar" (`08 05 5d 05 64 08 01`). Both Darfon chips have one; on the
 /// strip chip it lights the same front region as zone `0x01`.
+///
+/// **On the logo chip this is not a colour address.** Scored on the strip itself
+/// (findings §34), an effect frame at `0x5D` starts a running rainbow - ~186 deg of
+/// hue spread along the bar, at mode `0x00` and at `0x01` alike, and the colour
+/// written with it is ignored - while the lamp zone `0x01` holds a single colour.
+/// It is kept here because it is what the vendor's captures contain, not because
+/// the page writes it for a colour.
 pub const WHOLE_BAR: u8 = 0x5D;
+
+/// The zone that carries the **lamps** on both Darfon chips: `0x01`. Writing a
+/// colour and an effect frame here is what paints the front strip on the strip
+/// chip and the rear strip (together with the lid logo, whose lamps live in the
+/// same zone on the logo chip) on a PH18-73.
+pub const LAMP_ZONE: u8 = 0x01;
 
 
 
@@ -549,17 +594,19 @@ pub fn frames_for(light: StripLight) -> usize {
 /// `14 5d 00 00 ae c7 02`), so there is no second grammar to pair them with —
 /// one frame shape, one mode byte, and the light is chosen by zone.
 fn strip_frames_for(
+    chip: StripChip,
     zone: u8,
     effect: StripEffect,
     brightness: u8,
     color: (u8, u8, u8),
 ) -> Vec<[u8; FEATURE_LEN]> {
     let (red, green, blue) = color;
+    let mode = lamp_mode_id(chip, effect);
     let mut frames = Vec::with_capacity(4);
-    frames.push(zone_brightness_frame(zone, brightness, effect));
+    frames.push(zone_brightness_frame_mode(zone, brightness, mode));
     frames.push(colour_frame(zone, 0x00, red, green, blue));
     frames.push(colour_frame(zone, COLOUR_SLOT, red, green, blue));
-    frames.push(effect_frame(zone, brightness, effect));
+    frames.push(effect_frame_mode(zone, brightness, mode));
     frames
 }
 
@@ -589,7 +636,7 @@ pub fn strip_command(
 ) -> Vec<StripWrite> {
     let mut writes: Vec<StripWrite> = Vec::new();
     for (chip, zone) in light.addresses() {
-        let frames = strip_frames_for(*zone, effect, brightness, color);
+        let frames = strip_frames_for(*chip, *zone, effect, brightness, color);
         match writes.iter_mut().find(|write| write.chip == *chip) {
             Some(write) => write.frames.extend(frames),
             None => writes.push(StripWrite { chip: *chip, frames }),
@@ -772,7 +819,7 @@ mod tests {
         assert_eq!(all[1].chip, StripChip::Logo);
         assert_eq!(
             all[1].frames.last().unwrap(),
-            &effect_frame(WHOLE_BAR, 0, StripEffect::Off),
+            &effect_frame_mode(LAMP_ZONE, 0, 0x40),
             "the sequence still ends with the frame the device echoed"
         );
 
@@ -789,8 +836,46 @@ mod tests {
         assert_eq!(rear.len(), 1);
         assert_eq!(rear[0].chip, StripChip::Logo);
         let rear_zones: Vec<u8> = rear[0].frames.iter().map(zone_of).collect();
-        assert!(rear_zones.iter().all(|z| *z == WHOLE_BAR), "{rear_zones:?}");
-        assert!(!rear_zones.contains(&0x01), "the front strip stays put");
+        assert!(rear_zones.iter().all(|z| *z == LAMP_ZONE), "{rear_zones:?}");
+        // The two bars share the zone number `0x01` - they are separated by the
+        // chip the group is written on, which is why `StripWrite` carries it.
+        // Writing the front chip's lamp zone can therefore never reach the rear
+        // strip, and the reverse: `strip_chip_node(Logo)` opens the other node.
+        let modes: Vec<u8> = rear[0]
+            .frames
+            .iter()
+            .filter(|f| f[0] == 0x08)
+            .map(|f| f[5])
+            .collect();
+        assert_eq!(modes, vec![0x01, 0x01], "the logo chip's own Static id on both of its frames");
+    }
+
+    #[test]
+    fn the_logo_chip_numbers_its_effects_differently_and_0x5d_is_an_effect_only() {
+        // Scored on the rear strip's own pixels on a PH18-73 (findings §34):
+        //   lamp zone 0x01 + mode 0x01 -> 1466 lit px, hue 240, 19 deg spread (solid)
+        //   lamp zone 0x01 + Off        -> 0 lit px                              (dark)
+        //   selector 0x5D + mode 0x00  -> 1802 lit px, 186 deg spread            (rainbow)
+        //   selector 0x5D + mode 0x01  -> 1716 lit px, 197 deg spread            (rainbow)
+        assert_eq!(lamp_mode_id(StripChip::Logo, StripEffect::Static), 0x01);
+        assert_eq!(lamp_mode_id(StripChip::Logo, StripEffect::Off), 0x40);
+        assert_eq!(
+            lamp_mode_id(StripChip::Logo, StripEffect::Snake),
+            0x01,
+            "animated bytes are not delivered to the lamps: at 0x5D they rainbow, and at the lamp zone they are not registered"
+        );
+        assert_eq!(lamp_mode_id(StripChip::Strip, StripEffect::Static), 0x00, "the strip chip keeps the table measured on it");
+        assert_eq!(lamp_mode_id(StripChip::Strip, StripEffect::Off), 0x40);
+
+        // And a colour command must never put a 0x5D frame on the wire.
+        for effect in [StripEffect::Static, StripEffect::Breathing, StripEffect::Snake, StripEffect::Off] {
+            let rear = strip_command(StripLight::RearBar, effect, 100, (0xFF, 0x00, 0x00));
+            let zones: Vec<u8> = rear[0].frames.iter().map(zone_of).collect();
+            assert!(
+                zones.iter().all(|z| *z == LAMP_ZONE),
+                "{effect:?} put {zones:?} on the wire; 0x5D starts a rainbow that ignores the colour"
+            );
+        }
     }
 
     #[test]
@@ -824,8 +909,16 @@ mod tests {
         // region. Its zone numbers there answered nothing, and `14 01 …` on
         // that chip is the logo's per-lamp colour frame - a probe aimed at
         // "zone 01" repainted a logo lamp at (x734,y253) instead.
+        //
+        // Superseded by §34, which scored the same writes on the two lights
+        // separately: the pixels that moved were the logo's, and the strip's own
+        // pixels respond to the **lamp zone** `0x01` (1466 lit px at hue 240 with
+        // 19 deg of spread - a single colour) while a frame at `0x5D` puts a
+        // running rainbow on it (1802 lit px, 186 deg of spread) at mode `0x00`
+        // and at `0x01` alike. The logo's lamps and the rear strip are one group
+        // on this chip; `0x5D` is an effect selector, not an address.
         assert_eq!(StripLight::FrontStrip.addresses(), &[(StripChip::Strip, 0x01)]);
-        assert_eq!(StripLight::RearBar.addresses(), &[(StripChip::Logo, WHOLE_BAR)]);
+        assert_eq!(StripLight::RearBar.addresses(), &[(StripChip::Logo, LAMP_ZONE)]);
         let addresses = StripLight::All.addresses();
         assert!(
             !addresses

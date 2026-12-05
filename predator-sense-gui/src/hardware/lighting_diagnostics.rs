@@ -525,7 +525,7 @@ fn format_detection(summary: &DetectionSummary, out: &mut String) {
         // (`PH18-73-FINDINGS.md` §23). Saying so beats a reader assuming a bug.
         let _ = writeln!(
             out,
-            "    (the rear bar and the cover logo share that node; the front strip is a different chip)"
+            "    (the rear bar and the cover logo share that node and its lamp zone 0x01 - one light group: a colour written for one paints both; the front strip is a different chip)"
         );
     }
     let _ = writeln!(
