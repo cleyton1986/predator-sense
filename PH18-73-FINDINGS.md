@@ -1737,12 +1737,29 @@ All frames below are the app's own byte shapes on the `0xFF02` interface: report
    README's "the gaming-keyboard method is known to answer here" is a statement about the
    *read*; the write is measured now, and it is dark.
 
-**Still open, stated plainly.** The owner sees the WASD block stay dark under the app while
-the rest of the board follows. On this bench no USB write (zones `00/01/02/33/4E/4F/64`,
-slots `00-0D/10`, the `13` special) and no WMI write produces a WASD-only region, and none
-makes those four keys change — while the app's own Static frame measurably covers the area
-where they sit. Two candidates are left: the four keys belong to the `magkey` lighting
-function the official capability file lists for this model, whose transport is untraced; or
-the state he saw was left behind by earlier probe writes, which did address `4F` with
-brightness 0 and mode `0x40`. The next step is an eye verdict on a known state, not another
-sweep.
+**Still open — now with a mechanism, from the owner.** His verdict on a deck lit by the
+app's own Static bytes is **WASD dark**, so the symptom is real and reproducible, and my
+"29,128 px lit" is the rest of the board: those four keys sit outside what zone `01`
+repaints, and no pixel count of mine isolated them. His observation is sharper than any
+probe: **an animation reaches the WASD block while the rest of the board holds its last
+static colour; a static colour write recolours the board and leaves WASD dark.** So the
+effect frames (`08 02 <code> …`, codes `0x42`+) address something the colour frame
+(`14 00 00 …`) does not, and the question is now "which static frame addresses the target
+the effect frames already reach", not "is the block reachable at all".
+
+Remaining candidates: this model's declared `magkey` function (the official capability
+file lists `keyboard` **and** `magkey` separately, which would explain a group that
+ignores keyboard colour writes outright); the `08 05 …` strip-style family on the
+keyboard's other interfaces; or a colour slot that only lands once an effect is armed.
+The next instrument is the app's own traffic: `hidlog.c` is an `LD_PRELOAD` shim that
+records every `HIDIOCSFEATURE` and every `write()` to a hidraw node **with the node path**,
+proven against a known write (`ioctl nr=0x06 len=9 fd=4 node=/dev/hidraw3 data=00 14 00 00
+ff 00 00 00 ec`), so "static red" and "Breathing" from the UI can be diffed as bytes
+instead of reconstructed from captures.
+
+**Instrument caveat, applied to this section.** The scene changed between the 29,128 px
+measurement (18:1x) and a variance run at 18:4x: the same write then reported 669 lit px
+and the only "moving" pixels were a 2 px column at the old band's left edge; the frame
+showed a dark room. That variance run is **void**, and the rule it re-proves is that a
+region is only valid for the frame it was derived from — re-derive after any move, and
+re-run the known positive before believing any number.
