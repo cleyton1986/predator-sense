@@ -1117,3 +1117,79 @@ which suggests the light bar is driven through this same `a21a` device by way of
 the **output report** path (§13's `00 41 01 …`, four bytes per lamp) rather than
 by feature-report zones. That is unimplemented here and is the most promising
 remaining route to the front bar.
+
+## 20. The official app's own traffic, mined from the Windows captures (2026-12-05 08:1x)
+
+`~/claude-scratch/20261128-acer-box/acer-light-src/pcap/` on the acer box holds
+pcapng captures of the **official Windows PredatorSense** driving this class of
+machine, including one named `predator-rgb-milkyway.pcapng`. No `tshark` on any
+box and the USBPcap pseudo-header form in these files is not the tagged one, so
+the frames were recovered by **validating the checksum law**: an 8-byte window is
+a frame if its last byte is the complement of the sum of the first seven (or of
+those seven with byte 4 excluded). That gives a near-zero false-positive rate
+without needing the block layout, and file order is preserved.
+
+What the vendor sends that this branch did not know:
+
+**Keyboard (`05af:867b`, the `0xFF02` interface):**
+```
+b1 00 00 00 00 00 00 4e            open
+08 02 00 00 00 00 00 f5            open, second
+08 02 4f 0a 32 00 00 6a            per-zone brightness: zone 4F (WASD), 0x32 = 50 %
+14 00 01 00 00 00 00 ea            colour, slot 01 (WASD)
+13 00 00 08 00 00 00 e4            special
+08 02 4f 05 32 08 01 66            zone 4F effect frame: <zone> 05 <pct> <mode> 01
+08 02 01 0a 32 00 00 b8            per-zone brightness, zone 01
+08 02 33 05 32 08 01 82            zone 33, mode 08
+08 02 50 05 32 00 00 6e            zone 50
+08 02 31 05 32 e0 00 ad            zone 31, byte 6 = e0 (direction?)
+14 5d 00 00 ae c7 00 75            colour, zone 5d
+```
+The grammar is the strip's, not the app's: **`08 02 <zone> 05 <percent> <mode> 01`**
+with a per-zone brightness `08 02 <zone> 0A <percent>`. That is the same shape as
+`08 05 <zone> 05 <pct> <mode> 01` on the Darfon devices, and it explains the
+§19 brightness finding. The zones the vendor addresses on this keyboard include
+`0x4F` (WASD), `0x33`, `0x31`, `0x50` and `0x01` — the app's `MAG_*` code in byte 2
+is not part of this grammar at all, which is consistent with every `0x41`-`0x51`
+mode behaving like a held colour.
+
+**Milkyway / strip (`0d62:a21a`) from `predator-rgb-milkyway.pcapng`:**
+```
+14 01 09 00 ae c7 02 6e   colour, zone 01, sub-slot 09, tail 02   (cyan)
+08 05 01 09 64 00 01 83   effect,  zone 01, sub-slot 09
+14 02 05 00 00 00 03 e1   colour, zone 02, sub-slot 05, tail 03, black
+08 05 02 05 64 08 01 7e   effect,  zone 02, mode 08
+08 05 5d 05 64 08 01 23   effect,  zone 5d, mode 08
+08 00 5d 05 64 00 01 30   per-zone brightness, zone 5d
+```
+So the vendor addresses **sub-slot `0x09`** (this branch only sends `0x05`), puts
+a non-zero **tail byte** (`02`, `03`) in colour frames, and uses **mode `0x08`**.
+
+**What was tried with those bytes, and what it showed.** Sent to `0d62:a21a` with
+everything else dark, and differenced against a clean control (nothing written:
+`max|delta| = 59`, 2 px above threshold — the rig was stable):
+
+| arm | result |
+|---|---|
+| `14 01 09 ff 00 00 02` + `08 05 01 09 64 00 01` | no change above noise anywhere in the frame |
+| same with blue | no change |
+| `14 02 05 00 ff 00 03` + `08 05 02 05 64 08 01` | no change |
+| **control: the known ring frame** `14 01 05 ff 00 00 00` + `08 05 01 05 64 00 01` | **also no change** |
+
+That last row is why the other nulls are **not evidence**: at this camera position
+the rear strip is out of frame, so a write to it cannot be seen. The front /
+hand-rest bar is equally out of view. The milkyway grammar above is therefore a
+lead with a concrete frame set to try, not a refutation.
+
+**Two more negatives worth keeping.** (1) The output-report guess — report ID 0,
+payload `41 01` plus four bytes per lamp, 65-byte write, which is the form the
+driver builds at `0x1800016bf` before `hid_write` — was accepted (65 bytes written
+to the 512-bit output report) and produced 146 changed px against a ~300 px noise
+floor, i.e. nothing. The disassembly of that site zeroes the buffer after the
+`41 01` header, so it is likely an init/query, not the lamp carrier. (2) A mode
+sweep on the keyboard's zone `01` effect frame (`08 02 01 05 64 <mode> 01`) over
+six seconds per mode: modes `0x00`,`0x08`,`0x02`,`0x09` gave luminance 12.1-13.2,
+31.6-34.0, 13.0-14.0, 39.2-40.5 with swings of 1.0-2.3 and mask flips of 226-337
+px (noise), and modes `0x0a`,`0x10`,`0x20`,`0x28`,`0x57` darkened the panel to
+luminance ~1.0. So mode bytes change the panel's *state* — including off — but no
+mode tried produced a repeating luminance or pattern change.
