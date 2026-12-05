@@ -1655,3 +1655,38 @@ unresolvable name there would fail `systemd-modules-load` on every boot).
 laptop through predator-sense's own module; the fan-RPM reading works; and the PR text
 that called the quirk "experimental, not runtime-verified" can say it has been run on a
 PH18-73, with the numbers above.
+
+## 29. Boot-time autoload confirmed (2026-12-05 17:35, the notebook rebooted at the owner's instruction)
+
+Pre-reboot state was recorded first (`uptime -s 2026-12-04 13:22:35`, `facer` loaded,
+`acer_wmi` 0, `dkms status`: `facer/0.2, 7.3.4-3-MANJARO: installed`, no
+`/etc/modules-load.d/facer.conf`, `blacklist acer_wmi` in
+`/etc/modprobe.d/blacklist-acer_wmi.conf`). Reboot issued as
+`ssh <box> 'sudo systemctl reboot'` with the ssh control master closed first — a
+`nohup … reboot &` over ssh is a silent no-op and the post-check would then read the
+*previous* boot's journal.
+
+After the reboot (`uptime -s 2026-12-05 17:35:31`):
+
+- **`facer` loaded by itself at 4.70 s**, with `matched DMI quirk entry: Acer Predator
+  PH18-73`; `acer_wmi` still blacklisted and absent, and no `asense`/`linuwu` module.
+  So the `wmi:` aliases plus the blacklist are sufficient — no
+  `/etc/modules-load.d/facer.conf` is needed, which matters because an
+  unresolvable name there would fail `systemd-modules-load` on every boot.
+- Interfaces back without any userspace help: `acer` hwmon with `fan1_input`/`fan2_input`
+  and `pwm1`/`pwm1_enable = 2`; `platform_profile = performance` with the six choices;
+  writable `turbo_state`; both `gkbbl` nodes; all four HID nodes `crw-rw---- root:input`.
+- Re-verified functionally after the reboot, each write restored: profile
+  `performance → quiet → performance` (fan1 1972 then 1811 RPM), turbo `0 → 1 → 0`
+  (fan1 1715 / fan2 1730 at `1`), and the EC's `A1` target list read as the desktop
+  user without sudo: `a1 01 65 00` (one target, `0x65` = ModeKeyLED).
+- `installer --status` now shows all four components ✓ — including **PredatorSense key**,
+  which read ✗ before the reboot. The key path depends on the interface the quirk
+  creates, so this is consistent with the module being loaded from boot rather than
+  something having been installed in between (nothing was).
+- **One kernel message to carry forward:** at 11.17 s the profile class logs
+  `platform_profile: Failed to get profile for handler acer-wmi`, exactly once, while
+  `power-profiles-daemon` is running — a first read that lands before the WMI method
+  answers. Reads succeed consistently afterwards (three back-to-back reads returned
+  `performance`), so any consumer, this app included, has to tolerate a failed early
+  read rather than treat it as absence of support.
