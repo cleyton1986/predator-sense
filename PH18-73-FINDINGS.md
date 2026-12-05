@@ -909,72 +909,64 @@ The three-lamp addressing also means a
 per-lamp colour UI is possible for this light (the official profile already
 describes three differently coloured LEDs) - deliberately not built here.
 
-## 16. Why the keyboard changes only the WASD block (diagnosed, not fixed)
+## 16. Why the keyboard coloured only the WASD block: a colour slot, not a `MAG_*` flag
 
-Reported from the UI pass and reproduced in the plumbing: on this chassis the
-app writes its keyboard sequence to **`/dev/hidraw3`**, and the only keys that
-move are WASD.
+Reported from the UI pass: choosing a keyboard colour moves only WASD. The cause
+is one byte, and finding it took two wrong diagnoses.
 
-The keyboard `05af:867b` exposes four HID interfaces; interface 3 is the one
-whose report descriptor carries the Sunrex vendor usage page `0xFF02`, so the
-app's vendor-interface preference (`magic_rgb::find_in_class`) selects it -
-correctly, for the reports that live there. But the sequence that is known to
-work on this machine (`/usr/local/bin/acer-rgb`, written from measurements on
-this box) splits the reports across two interfaces:
+**The interface map, measured** (`device/report_descriptor`, first item):
+`05af:867b` exposes four interfaces answering `06 89 ff` (`0xFF89`),
+`06 00 ff` (`0xFF00`), `05 ff` (`0x00FF`) and `06 02 ff` (`0xFF02`). The app's
+vendor-page preference selects `0xFF02`, and that is where the working
+third-party controller on this machine also sends its headers, its `88 <percent>`
+frame and its panel colour.
 
-| interface | reports it receives |
-|---|---|
-| 0 | `14 01 00 R G B`, `14 01 05 R G B`, `08 05 01 05 64 00 01`, `08 00 01 05 64 00 01` — the panel colours and the effect |
-| 3 | `88 <brightness>`, `B1`, `08 02 …`, `08 02 01 0A 32`, `14 00 00 R G B` — headers, brightness and the WASD block |
+**Retracted - the first diagnosis.** "The panel colours live on the `0xFF89`
+interface; the app writes everything to `0xFF02`, therefore only WASD moves."
+That was inferred from the recipe's split, never measured. With the whole board
+in frame, the app's own colour frame on `0xFF02` **with slot byte `0x00`**
+recolours the entire panel, far half included, and the `0xFF89` frames add
+nothing observable. The branch had implemented that companion write
+(`sunrex::panel_static_frames`); it is removed by this commit, and the interface
+map survives as a comment on `sunrex::VENDOR_USAGE_PAGE` instead.
 
-So the app sends the *whole* pipeline to interface 3, which is exactly the
-interface that owns brightness, the headers and the WASD zone: the WASD block
-answers and the rest of the keyboard does not. The two header reports the app
-sends first (`00 B1 … 4E`, `08 02 … F5`) are iface-3 reports, which is why they
-look harmless there.
+**The actual cause.** `keyboard_reports` builds the colour report as
+`14 00 <byte3> R G B 00 ck` with `byte3 = is_mag`, where `is_mag` is true for
+any code in `0x40..=0x4E` - and `Static` is `MAG_STATIC` = `0x41`. On this
+generation byte 3 is a colour **slot**: the working controller uses
+`14 00 00 R G B` for the panel and `14 00 01 R G B` for the WASD zone. So the
+app was addressing the WASD slot by construction, exactly as reported.
 
-**No attestation here either**: `HIDIOCGFEATURE` on `hidraw3` answers
-`88 00 01 0a 32 00 00 00`, unchanged by any write, so a keyboard fix cannot be
-verified by reading the device the way the ring can.
+| write (interface `0xFF02`, global brightness 100 %) | near half R/G/B | far half R/G/B |
+|---|---|---|
+| slot `0x00` red | 27726 / 0 / 310 | 4333 / 0 / 34 |
+| slot `0x01` blue, from that red state | 28484 / 0 / 1186 | 4033 / 0 / **36** (still red) |
+| slot `0x00` green | 26660 / 1111 / 1196 | 708 / **4684** / 36 |
+| slot `0x01` yellow, from that green state | 26218 / 1344 / 322 | 852 / **4586** / 35 (still green) |
 
-What this branch now does, with the same product scoping as the logo (§15):
-`sunrex::panel_static_frames` builds the five frames the working controller on
-this machine sends to interface 0 -
+Slot `0x01` reaches the near region and leaves the far half showing its previous
+colour; slot `0x00` repaints both. That is the WASD symptom, optically.
 
-```
-00 14 01 00 R G B 00 ck     zone 1, sub-slot 0x00
-00 14 01 05 R G B 00 ck     zone 1, sub-slot 0x05
-00 14 01 00 R G B 00 ck     the recipe writes 0x00 twice
-00 08 05 01 05 <pct> 00 01 ck   effect, mode byte 0 = static
-00 08 00 01 05 <pct> 00 01 ck   that zone's own brightness
-```
+**Retracted - the second diagnosis.** That the panel's global `88 <percent>`
+frame gates visibility (the app never writes it). Sending `88 01` and then a
+colour frame produced the same lit area as `88 64` (135,511 against 135,117 lit
+pixels), so it is not the lever.
 
-and `set_keyboard_effect` appends them to the interface-0 node (found by its
-descriptor's usage page `0xFF89`, not by being listed first) **only** for
-product `0x867B` and **only** for `Static`. Every other keyboard product, and
-this product's other effects, keep the previous single-interface sequence
-unchanged - the mode byte on interface 0 has never been observed for anything
-but static, and an unverified byte is worse than a known partial write.
+**What ships.** `ColourSlot` chosen from the product id: `05af:867b` sends slot
+`0x00`, every other keyboard keeps `is_mag` as before. Cells pin the frame bytes
+(0x14 00 00 … with the checksum that covers them), pin that only byte 3 and its
+checksum may differ between the two layouts, and pin the interface lookup itself
+so `VENDOR_USAGE_PAGE` is a tested lever - an arm that shifts it now goes red.
+Four mutation arms for this layer, all killed.
 
-Two things worth noticing about those frames: they are **the same grammar the
-rear strip takes** (`14 <zone> <slot> R G B 00 ck`, `08 <sub> <zone> 05 <pct>
-<mode> 01 ck`, checksum `!sum`) - the controller that works on this chassis
-drives the Sunrex keyboard and both Darfon lights with one set of helpers, which
-is evidence the frame law is per-generation rather than per-vendor. And the
-`acer-rgb` source states plainly that **a byte-exact replay of the vendor's
-captured keyboard frames leaves this panel dark**, so these bytes come from what
-worked on the machine, not from the capture.
-
-What is *not* settled: whether the companion frames are necessary on hardware.
-From the side camera position only the near-left wedge of the board is in frame
-(§17) - and that wedge is where the WASD zone sits - so writing interface 3
-alone already recolours everything the camera can see, and interface 3 plus
-interface 0 looks the same. The two are distinguishable only from a photo that
-includes the right half of the board. Also probe hygiene: a hidraw class
-directory has its own `uevent` (just `MINOR=`); the `HID_ID=` line is at
-`device/uevent`. A lookup that reads the first one matches nothing and reports
-"no such interface" - which is how this probe failed twice before it wrote
-anything.
+**Not verified through the GUI.** The headless click pass failed on screen
+geometry in this session (the colour-swatch landmark detector locked onto the
+keyboard mockup's saturated row, so the clicks landed off the grid), and the
+blind pass before it had scrolled one row and selected `Slash 1` by accident -
+worth knowing, because an effect mode that was never chosen looks like a lighting
+bug. The shipped path is therefore evidenced at the device (the table above) and
+at the frame bytes (the cells), and the UI pass stays a runbook step for the
+owner.
 
 ## 17. A webcam as the verification channel, and what it can and cannot settle
 
