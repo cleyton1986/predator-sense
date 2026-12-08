@@ -4674,8 +4674,15 @@ acer_predator_v4_platform_profile_set(struct platform_profile_handler *pprof,
 		return -EIO;
 	#endif
 
-	if (tp != acer_predator_v4_max_perf)
+	if (tp != acer_predator_v4_max_perf) {
+		#if RTLNX_VER_MIN(6, 14, 0)
+		/* The mode key sends this back as a WMI command value. */
+		last_non_turbo_profile = (tp << 8) |
+			ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET_WMI;
+		#else
 		last_non_turbo_profile = tp;
+		#endif
+	}
 
 	return 0;
 }
