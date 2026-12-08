@@ -135,6 +135,7 @@ pub(crate) mod command {
 
 pub(crate) mod hardware {
     pub const PREDATOR_KEY_CODE: u16 = 425;
+    pub const PHN16_72_PREDATOR_KEY_CODE: u16 = 148;
     pub const INPUT_EVENT_KEY: u16 = 1;
     pub const INPUT_VALUE_PRESS: i32 = 1;
     pub const INPUT_DEVICE_NAMES: [&str; 2] = ["Acer WMI hotkeys", "AT Translated Set 2 keyboard"];
