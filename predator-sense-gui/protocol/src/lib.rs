@@ -2,6 +2,9 @@
 
 //! Stable userspace contract shared by the GUI, installer, and privileged helper.
 
+pub mod ec_hid;
+pub mod official_devices;
+
 pub mod application {
     pub const DBUS_ID: &str = "com.predator.sense";
     pub const DBUS_OBJECT_PATH: &str = "/com/predator/sense";
