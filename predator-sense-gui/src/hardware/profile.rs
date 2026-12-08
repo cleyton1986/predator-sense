@@ -62,6 +62,13 @@ pub fn apply_in_flight() -> bool {
         || CALIBRATIONS_IN_FLIGHT.load(Ordering::Relaxed) > 0
 }
 
+/// True while a calibration is queued or running. A caller on the GTK thread
+/// must not wait on the switching worker then: it would freeze the window for
+/// the whole calibration.
+pub fn calibration_in_flight() -> bool {
+    CALIBRATIONS_IN_FLIGHT.load(Ordering::Relaxed) > 0
+}
+
 /// Releases the in-flight count on every exit path.
 struct ApplyGuard(&'static AtomicUsize);
 
@@ -2259,6 +2266,7 @@ mod tests {
         );
 
         assert!(apply_in_flight());
+        assert!(calibration_in_flight());
 
         assert!(matches!(
             probe_started_rx.try_recv(),

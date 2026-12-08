@@ -201,7 +201,11 @@ pub fn build(app: &adw::Application) {
             });
         }
         glib::timeout_add_seconds_local(2, move || {
-            if crate::app_state::is_window_visible() {
+            // A switch or calibration in progress passes through modes
+            // nobody chose; the next tick shows where it ended.
+            if crate::app_state::is_window_visible()
+                && !crate::hardware::profile::apply_in_flight()
+            {
                 apply_if_changed();
             }
             glib::ControlFlow::Continue

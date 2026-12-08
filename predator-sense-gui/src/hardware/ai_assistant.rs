@@ -610,6 +610,11 @@ pub fn describe(tool: &ToolCall) -> String {
 pub fn execute(tool: &ToolCall) -> Result<(), String> {
     validate(tool)?;
     match tool {
+        // This runs on the GTK thread, and set_profile waits for its turn on
+        // the worker a calibration occupies.
+        ToolCall::SetThermalProfile(_) if profile::calibration_in_flight() => {
+            Err(crate::i18n::t("ai_err_calibrating").to_string())
+        }
         ToolCall::SetThermalProfile(p) => profile::set_profile(*p),
         ToolCall::SetRgbStaticColor { r, g, b } => rgb::apply_static_all_zones(*r, *g, *b),
         ToolCall::SetRgbDynamicEffect { mode, speed, brightness, direction, r, g, b } => {
