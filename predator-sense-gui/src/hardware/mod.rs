@@ -49,3 +49,4 @@ pub mod storage;
 pub mod sysinfo;
 pub mod temp_limit;
 pub mod thermal_profile;
+pub mod wmi_cover_logo;

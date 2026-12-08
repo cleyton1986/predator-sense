@@ -148,7 +148,11 @@ impl From<Hardware> for Lights {
             reduced_motion: false,
             // A one-colour bar is the PH16-72's or PH18-72's here: the PH16-71's has zones.
             other_bar: hw.bar == Some(crate::hardware::effects::themes::BarKind::OneColour),
-            cover_logo: LogoEffects::ALL,
+            cover_logo: if hw.logo == Some(LogoKind::Wmi) {
+                LogoEffects::default()
+            } else {
+                LogoEffects::ALL
+            },
         }
     }
 }
@@ -175,14 +179,14 @@ impl Lights {
     /// for the lights, the preview and the Themes tab take a theme's looks from.
     pub fn looks(&self, theme: &Theme) -> ThemeLights {
         let mut looks = theme.lights_where(&self.hw, |kind| self.draws_on(kind));
-        if self.hw.logo == Some(LogoKind::Ene) {
+        if matches!(self.hw.logo, Some(LogoKind::Ene | LogoKind::Wmi)) {
             if let Some(LightLook::Firmware { effect, .. }) = &mut looks.logo {
                 let offered = match effect.as_str() {
                     "hw.breathing" => self.cover_logo.breath,
                     "hw.neon" => self.cover_logo.neon,
                     _ => true,
                 };
-                if !offered {
+                if !offered || self.hw.logo == Some(LogoKind::Wmi) {
                     *effect = "hw.static".to_string();
                 }
             }
@@ -294,11 +298,16 @@ fn manual(plan: &mut Plan, m: &ManualSetup, brightness: Brightness, lights: &Lig
                 ..l
             });
         }
-        Some(LogoKind::Ene) => {
+        Some(LogoKind::Ene | LogoKind::Wmi) => {
             plan.cover_logo = m.cover_logo.as_ref().map(|l| CoverLogoSettings {
                 enabled: l.enabled,
                 config: crate::hardware::rgb::RgbConfig {
                     brightness: brightness.logo,
+                    mode: if hw.logo == Some(LogoKind::Wmi) {
+                        RgbMode::Static
+                    } else {
+                        l.config.mode
+                    },
                     ..l.config.clone()
                 },
             });
@@ -385,7 +394,7 @@ fn theme(plan: &mut Plan, choice: &ThemeChoice, brightness: Brightness, lights: 
                     brightness.logo,
                 ));
             }
-            (Some(LogoKind::Ene), Some((kind, colour))) => {
+            (Some(LogoKind::Ene | LogoKind::Wmi), Some((kind, colour))) => {
                 let mode = match kind {
                     LogoLook::Still => RgbMode::Static,
                     LogoLook::Pulse => RgbMode::Breath,
@@ -830,6 +839,52 @@ mod tests {
         setup.brightness.keyboard = 30;
         setup.brightness.logo = 20;
         setup
+    }
+
+    #[test]
+    fn wmi_logo_uses_static_colour_for_dynamic_themes() {
+        let lights = Lights::from(Hardware {
+            logo: Some(LogoKind::Wmi),
+            ..Hardware::default()
+        });
+
+        let setup = theme_setup("breathe");
+        let p = plan(&setup, &lights);
+        let logo = p.cover_logo.expect("WMI logo");
+
+        assert_eq!(logo.config.mode, RgbMode::Static);
+        assert!(p.unwritten.is_empty());
+
+        let theme = ThemeChoice::new(find("breathe").unwrap()).theme().unwrap();
+        assert_eq!(
+            lights.looks(&theme).logo.unwrap().effect_id(),
+            "hw.static"
+        );
+    }
+
+    #[test]
+    fn imported_manual_logo_effect_resolves_to_static_on_wmi() {
+        let lights = Lights::from(Hardware {
+            logo: Some(LogoKind::Wmi),
+            ..Hardware::default()
+        });
+
+        let mut setup = other_lights();
+        let saved = manual_of(&mut setup).cover_logo.as_mut().unwrap();
+
+        saved.config.mode = RgbMode::Neon;
+        saved.enabled = true;
+
+        let applied = plan(&setup, &lights).cover_logo.unwrap();
+
+        assert_eq!(applied.config.mode, RgbMode::Static);
+        assert_eq!(applied.config.brightness, 20);
+        assert!(applied.enabled);
+
+        assert_eq!(
+            manual_of(&mut setup).cover_logo.as_ref().unwrap().config.mode,
+            RgbMode::Neon
+        );
     }
 
     #[test]

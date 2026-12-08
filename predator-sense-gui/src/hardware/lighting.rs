@@ -268,6 +268,11 @@ impl Writers for SystemWriters {
     /// controller has none), with brightness 0 sent as its page's power switch sent off
     /// (`lighting_model::cover_logo_command`).
     fn cover_logo(&mut self, state: &CoverLogoSettings) -> Option<Result<(), String>> {
+        if super::wmi_cover_logo::is_available() {
+            let sent = lighting_model::cover_logo_command(state);
+            return Some(super::wmi_cover_logo::apply(&sent));
+        }
+
         super::hid_rgb::is_available().then(|| {
             let sent = lighting_model::cover_logo_command(state);
             super::hid_rgb::set_cover_logo(sent.enabled, &sent.config)
@@ -416,7 +421,8 @@ pub fn lights() -> Lights {
 fn lights_asking(ask: Ask) -> Lights {
     let caps = super::capabilities::get();
     let others = others();
-    let ene_logo = ene_logo_effects(others.ene_logo_wanted, ask);
+    let wmi_logo = super::wmi_cover_logo::is_available();
+    let ene_logo = ene_logo_effects(others.ene_logo_wanted && !wmi_logo, ask);
     let renderer = super::lighting_renderer::renderer().status();
     lights_from(Found {
         keyboard_rgb: caps.keyboard_rgb,
@@ -432,6 +438,7 @@ fn lights_asking(ask: Ask) -> Lights {
         other_bar: caps.light_bar && super::light_bar::has_extended_effects(),
         darfon_logo: others.darfon_logo,
         ene_logo: !ene_logo.is_empty(),
+        wmi_logo,
         ene_logo_effects: lighting_model::LogoEffects::of(&ene_logo),
         renderer_stopped: renderer.stopped,
         react_to_typing: super::key_input::react_to_typing(),
@@ -681,6 +688,10 @@ fn ene_logo_effects(wanted: bool, ask: Ask) -> Vec<RgbMode> {
 /// The ENE logo's effects on this machine (of [`COVER_LOGO_EFFECTS`]), as answered so far;
 /// empty without the logo. Asks nothing.
 pub fn cover_logo_effects() -> Vec<RgbMode> {
+    if super::wmi_cover_logo::is_available() {
+        return vec![RgbMode::Static];
+    }
+
     ene_logo_effects(others().ene_logo_wanted, Ask::No)
 }
 
@@ -688,6 +699,10 @@ pub fn cover_logo_effects() -> Vec<RgbMode> {
 /// on the UI thread, unless it was found or another query is under way, as the RGB page
 /// asked it when it was built. Nothing on a machine where the ENE logo is not looked for.
 pub fn ask_cover_logo_effects() {
+    if super::wmi_cover_logo::is_available() {
+        return;
+    }
+
     let _ = ene_logo_effects(others().ene_logo_wanted, Ask::Now);
 }
 
@@ -732,6 +747,7 @@ struct Found {
     /// The 2024 models' lid logo, and the ENE one ([`OtherLights`]).
     darfon_logo: bool,
     ene_logo: bool,
+    wmi_logo: bool,
     /// The ENE logo's effects besides Static ([`ene_logo_effects`]).
     ene_logo_effects: lighting_model::LogoEffects,
     /// The lighting renderer has stopped for good (`Status::stopped`: an internal error,
@@ -767,6 +783,8 @@ fn lights_from(found: Found) -> Lights {
     };
     let logo = if found.darfon_logo {
         Some(LogoKind::Darfon)
+    } else if found.wmi_logo {
+        Some(LogoKind::Wmi)
     } else if found.ene_logo {
         Some(LogoKind::Ene)
     } else {
@@ -791,7 +809,9 @@ fn lights_from(found: Found) -> Lights {
         reduced_motion: found.reduced_motion,
         other_bar: bar.is_some() && found.other_bar,
         // What the ENE logo advertises; any other machine has nothing to hold back.
-        cover_logo: if logo == Some(LogoKind::Ene) {
+        cover_logo: if logo == Some(LogoKind::Wmi) {
+            lighting_model::LogoEffects::default()
+        } else if logo == Some(LogoKind::Ene) {
             found.ene_logo_effects
         } else {
             lighting_model::LogoEffects::ALL
@@ -1381,6 +1401,7 @@ fn restored(lights: Lights, previewed: LightSet) -> Lights {
     let logo = lights.hw.logo.filter(|kind| match kind {
         LogoKind::Darfon => previewed.magic_logo,
         LogoKind::Ene => previewed.cover_logo,
+        LogoKind::Wmi => true,
     });
     Lights {
         hw: Hardware {
@@ -1552,6 +1573,8 @@ fn apply_mode_as(change: ModeChange, preview: bool, rewrite_keyboard: bool, cont
     // and, once "Show on my laptop" has ended, every light it changed.
     let mut rewrite = LightSet {
         four_zone_keyboard: four_zone_drawn(audio, capture_ran),
+        // The WMI backend checks the actual firmware state before writing.
+        cover_logo: lights.hw.logo == Some(LogoKind::Wmi),
         ..LightSet::default()
     };
     if !preview {
@@ -1969,7 +1992,16 @@ pub fn store_keyboard_level(percent: u8) -> bool {
 /// Before the start-up [`restore_saved`], which applies what the migration moves into
 /// `lighting_modes`, and which waits for nothing else.
 pub fn migrate_at_startup() {
-    let (cfg, save) = config::with_startup_migrations(config::load_app_config_source(), None);
+    let source = config::load_app_config_source();
+    let readable = !matches!(&source, config::AppConfigSource::Unreadable(_));
+    let (mut cfg, mut save) = config::with_startup_migrations(source, None);
+
+    if readable && cfg.cover_logo.is_none() && super::wmi_cover_logo::is_available() {
+        if let Some(state) = super::wmi_cover_logo::read() {
+            save |= super::wmi_cover_logo::import_initial_state(&mut cfg, state);
+        }
+    }
+
     if save {
         if let Err(e) = config::save_app_config(&cfg) {
             super::applog::error(&format!("startup: migrated lighting not saved: {e}"));
@@ -3052,6 +3084,22 @@ mod tests {
                 AudioSync::Leave
             );
         }
+    }
+
+    #[test]
+    fn wmi_cover_logo_is_detected_without_an_ene_controller() {
+        let lights = lights_from(Found {
+            four_zone_keyboard: true,
+            wmi_logo: true,
+            ..Found::default()
+        });
+
+        assert_eq!(lights.hw.keyboard, Some(KeyboardKind::Zones4));
+        assert_eq!(lights.hw.logo, Some(LogoKind::Wmi));
+        assert_eq!(lights.cover_logo, lighting_model::LogoEffects::default());
+
+        let restored = restored(lights, LightSet::default());
+        assert_eq!(restored.hw.logo, Some(LogoKind::Wmi));
     }
 
     #[test]

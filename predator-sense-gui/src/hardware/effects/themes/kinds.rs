@@ -46,6 +46,8 @@ pub enum BarKind {
 pub enum LogoKind {
     Darfon,
     Ene,
+    /// Dedicated static RGB cover logo exposed by facer.
+    Wmi,
 }
 
 /// The lights a machine has, by kind (the reference design's `kb`, `bar`, `logo` of a model).

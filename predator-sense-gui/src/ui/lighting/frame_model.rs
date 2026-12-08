@@ -104,7 +104,7 @@ fn all_off(setup: &LightingSetup, hw: &Hardware) -> bool {
     // The logos' Off: the Darfon logo's off sequence, the ENE logo's power switched off.
     match hw.logo {
         Some(LogoKind::Darfon) => states.extend(m.magic_logo.map(|l| l.effect.is_none())),
-        Some(LogoKind::Ene) => states.extend(m.cover_logo.as_ref().map(|l| !l.enabled)),
+        Some(LogoKind::Ene | LogoKind::Wmi) => states.extend(m.cover_logo.as_ref().map(|l| !l.enabled)),
         None => {}
     }
     !states.is_empty() && states.iter().all(|off| *off)
@@ -701,11 +701,16 @@ fn logo_words(
                 words.push(spoken([l.red, l.green, l.blue]));
             }
         }
-        LogoKind::Ene => {
+        LogoKind::Ene | LogoKind::Wmi => {
             let l = m.cover_logo.as_ref()?;
-            let tile = Tile::CoverLogo(l.enabled.then_some(l.config.mode));
+            let mode = if logo == Some(LogoKind::Wmi) {
+                RgbMode::Static
+            } else {
+                l.config.mode
+            };
+            let tile = Tile::CoverLogo(l.enabled.then_some(mode));
             words.push(i18n::t(tile.label_key()).to_string());
-            if l.enabled && l.config.mode == RgbMode::Static {
+            if l.enabled && mode == RgbMode::Static {
                 words.push(spoken([l.config.red, l.config.green, l.config.blue]));
             }
         }

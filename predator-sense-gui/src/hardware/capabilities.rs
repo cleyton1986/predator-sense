@@ -22,7 +22,7 @@ pub struct Capabilities {
     pub performance_profiles: bool,
     /// RGB keyboard backlight (/dev/acer-gkbbl-*).
     pub rgb: bool,
-    /// Independently addressable RGB logo on the display lid (ENE target 0x83).
+    /// Independently addressable RGB logo on the display lid (ENE, Darfon or WMI).
     pub cover_logo: bool,
     /// Chassis light bar over the firmware's WMI lighting channel
     /// (`hardware::light_bar`). A separate device from `cover_logo` above:
@@ -118,7 +118,8 @@ impl Capabilities {
                 || crate::hardware::hid_rgb::is_available()
                 || crate::hardware::magic_rgb::is_keyboard_available()
                 || crate::hardware::chicony_rgb::is_available(),
-            cover_logo: crate::hardware::hid_rgb::has_cover_logo()
+            cover_logo: crate::hardware::wmi_cover_logo::is_available()
+                || crate::hardware::hid_rgb::has_cover_logo()
                 || crate::hardware::magic_rgb::is_logo_available(),
             light_bar: crate::hardware::light_bar::is_available(),
             light_bar_zones: crate::hardware::light_bar_zones::is_available(),
