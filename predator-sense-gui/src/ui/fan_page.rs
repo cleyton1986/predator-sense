@@ -275,8 +275,8 @@ fn refresh_tier_power(tier_labels: &[(PowerProfile, gtk::Label)]) {
 /// Calibration writes every supported index and waits for the EC to reprogram
 /// the power limits after each one, so it takes seconds, not milliseconds -
 /// long enough for the compositor to mark a blocked window as not responding.
-/// It runs on its own thread and hops back through `idle_add_local_once`, the
-/// same pattern the GPU and usage pages already use for slow probes.
+/// It runs on the profile-switching worker, with the result collected
+/// asynchronously by the GTK thread.
 fn start_calibration(button: &gtk::Button, ui: &FirmwareUi) {
     let status = &ui.status;
     // Restored verbatim if the run fails, so a Recalibrate button does not come
@@ -300,10 +300,7 @@ fn start_calibration(button: &gtk::Button, ui: &FirmwareUi) {
     let button = button.clone();
     let status = status.clone();
     let ui = ui.clone();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(crate::hardware::thermal_profile::calibrate());
-    });
+    let receiver = profile::request_calibration();
     let mut hold = hold;
     glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
         let result = match receiver.try_recv() {

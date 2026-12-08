@@ -95,11 +95,11 @@ const BACKSTOP: Duration = Duration::from_secs(60);
 /// second added about 1900 SMIs over ten seconds). The mode is asked for by
 /// several timers, so reading it on every call kept the CPU taking SMIs for as
 /// long as the app ran, window closed or not.
-struct IndexCache {
+struct FirmwareByteCache {
     last: Mutex<Option<(u8, Instant)>>,
 }
 
-impl IndexCache {
+impl FirmwareByteCache {
     const fn new() -> Self {
         Self {
             last: Mutex::new(None),
@@ -142,7 +142,9 @@ impl IndexCache {
     }
 }
 
-static INDEX: IndexCache = IndexCache::new();
+static INDEX: FirmwareByteCache = FirmwareByteCache::new();
+
+static SUPPORTED_MASK: FirmwareByteCache = FirmwareByteCache::new();
 
 fn read_index() -> Option<u8> {
     read_trimmed(&index_path())?.parse().ok()
@@ -150,7 +152,7 @@ fn read_index() -> Option<u8> {
 
 /// Currently active firmware index, as last read or written.
 ///
-/// Remembered rather than read on every call; see [`IndexCache`]. Callers that
+/// Remembered rather than read on every call; see [`FirmwareByteCache`]. Callers that
 /// must see the firmware itself, such as calibration confirming a write took,
 /// use [`read`].
 pub fn current() -> Option<u8> {
@@ -186,11 +188,25 @@ fn firmware_identity() -> String {
     shared::firmware_identity(Path::new(SYSFS_ROOT))
 }
 
-/// Indices the firmware says it accepts.
-pub fn supported() -> Vec<u8> {
+fn read_supported_mask() -> Option<u8> {
     read_trimmed(&supported_path())
         .as_deref()
         .and_then(shared::parse_mask)
+}
+
+/// Indices the firmware says it accepts, read directly from the firmware.
+pub fn supported() -> Vec<u8> {
+    SUPPORTED_MASK
+        .refresh(Instant::now(), read_supported_mask)
+        .map(shared::indices_from_mask)
+        .unwrap_or_default()
+}
+
+/// Supported indices for profile readback, without querying the firmware
+/// on every UI timer tick.
+pub fn cached_supported() -> Vec<u8> {
+    SUPPORTED_MASK
+        .get(Instant::now(), read_supported_mask)
         .map(shared::indices_from_mask)
         .unwrap_or_default()
 }
@@ -838,7 +854,7 @@ mod tests {
 
     #[test]
     fn a_fresh_index_is_served_without_reading_the_firmware() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         assert_eq!(cache.get(start, || Some(4)), Some(4));
         assert_eq!(cache.get(start + Duration::from_secs(59), reads_none), Some(4));
@@ -847,7 +863,7 @@ mod tests {
     /// The backstop: a change nothing announced is seen within a minute.
     #[test]
     fn an_index_older_than_the_backstop_is_read_again() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         cache.get(start, || Some(4));
         assert_eq!(cache.get(start + BACKSTOP, || Some(5)), Some(5));
@@ -858,7 +874,7 @@ mod tests {
     /// restarts the backstop, with no read of its own.
     #[test]
     fn a_notified_index_replaces_the_remembered_one() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         cache.get(start, || Some(4));
         let later = start + Duration::from_secs(50);
@@ -869,7 +885,7 @@ mod tests {
     /// Resume and a change through platform_profile: the next caller reads.
     #[test]
     fn a_forgotten_index_is_read_by_the_next_caller() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         cache.get(start, || Some(4));
         cache.clear();
@@ -880,7 +896,7 @@ mod tests {
     /// next successful one for a minute.
     #[test]
     fn a_failed_read_is_not_remembered() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         assert_eq!(cache.get(start, || None), None);
         assert_eq!(cache.get(start, || Some(4)), Some(4));
@@ -900,7 +916,7 @@ mod tests {
     /// A live read replaces whatever was remembered, however fresh.
     #[test]
     fn a_live_read_replaces_the_remembered_index() {
-        let cache = IndexCache::new();
+        let cache = FirmwareByteCache::new();
         let start = Instant::now();
         cache.put(Some(4), start);
         assert_eq!(cache.refresh(start, || Some(6)), Some(6));
