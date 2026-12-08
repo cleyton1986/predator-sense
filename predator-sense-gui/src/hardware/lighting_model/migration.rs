@@ -128,6 +128,7 @@ mod tests {
                 direction: 1,
             },
             LightBarState {
+                strip_select: crate::hardware::light_bar::STRIP_BOTH,
                 mode: LightBarMode::Breathing,
                 speed: 1,
                 brightness: 30,

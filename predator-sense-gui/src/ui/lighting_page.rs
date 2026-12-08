@@ -136,6 +136,10 @@ impl Machine {
                 bar_modes: crate::hardware::light_bar::LightBarMode::available(),
                 bar_speed: crate::hardware::light_bar::speed_range(),
                 zones: caps.light_bar_zones,
+                // Sysfs lookups, done once with the rest of the page's facts:
+                // a chassis with a node for each Darfon strip chip can address
+                // its bars separately.
+                bar_chips: crate::hardware::light_bar::strip_has_two_chips(),
                 four_zone,
                 // From its capability report, as answered when the page was built.
                 cover_logo_effects: lighting::cover_logo_effects(),
