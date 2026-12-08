@@ -79,7 +79,7 @@ pub const ZONE_SLOT: u8 = 0x05;
 /// rule the Sunrex keyboards of this generation use.
 ///
 /// Not the rule the Windows driver uses. Its own frames (see
-/// `PH18-73-FINDINGS.md` §12) compute the complement over bytes 0..6 with the
+/// `docs/PH18-73-FINDINGS.md` §12) compute the complement over bytes 0..6 with the
 /// *brightness byte excluded*, and address the ring with slot `0x01` where the
 /// frames here - and the ones observed working on the machine - use `0x05`.
 /// The two rules coincide whenever brightness is 0, which is every `Off` frame
@@ -229,9 +229,8 @@ pub const COLOUR_SLOT: u8 = 0x05;
 /// least that one class id is a zone selector (a whole-bar group), and the mode
 /// byte carries the small numbers this table now uses: the same numbering the
 /// app's own light-bar modes already have (`Snake = 0x08`, `Wave = 0x04`, …).
-/// Watching confirms the direction: mode `0x08` on the front strip produced a
-/// light whose colour cycled across the sample window, while mode `0x00` held a
-/// single colour, and the owner saw the same cycling on the chassis.
+/// No mode byte has been seen animating the bar (findings §23), so the app
+/// writes only `Static` and `Off` ([`StripEffect::shown`]).
 pub enum StripEffect {
     /// `0x00` — watched: the strip holds one colour.
     Static,
@@ -242,8 +241,8 @@ pub enum StripEffect {
     Ripple,
     Scanner,
     Strobe,
-    /// `0x08` — watched animating (colour cycling) on the front strip, and the
-    /// mode the vendor's captured frames carry.
+    /// `0x08` — the mode the vendor's captured frames carry. Not seen animating
+    /// (findings §23).
     Snake,
     SnakeRainbow,
     Lightning,
@@ -267,6 +266,15 @@ pub enum EffectProvenance {
 }
 
 impl StripEffect {
+    /// What the app writes for this effect. No mode byte has been seen moving
+    /// the bar, so everything but `Off` goes out as `Static`.
+    pub fn shown(self) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            _ => Self::Static,
+        }
+    }
+
     pub fn wire_id(self) -> u8 {
         match self {
             Self::Static => 0x00,
@@ -370,6 +378,14 @@ pub enum StripLight {
 }
 
 impl StripLight {
+    /// Whether a write to this light also repaints the lid logo: the rear bar
+    /// and the logo are one lamp group on the logo chip.
+    pub fn touches_logo(self) -> bool {
+        self.addresses()
+            .iter()
+            .any(|(chip, _)| *chip == StripChip::Logo)
+    }
+
     /// The `(chip, zone)` addresses this light is written on.
     pub fn addresses(self) -> &'static [(StripChip, u8)] {
         match self {
@@ -428,7 +444,7 @@ pub struct EffectRecord {
 /// front strip and hand rest (§21), not the rear bar (§23).
 /// Read out of the class registration in `DarfonUSBController.dll` 5.1.532
 /// (records built at `0x18000c029`-`0x18000e200`, name string, then id and
-/// flags; see `PH18-73-FINDINGS.md` §11). `OPMODE`, `LightShow`, `Direct` and
+/// flags; see `docs/PH18-73-FINDINGS.md` §11). `OPMODE`, `LightShow`, `Direct` and
 /// `SPROUTING`/`DISCO` are listed because the class registers them; that a
 /// name is in this table is not a claim that it is a good idea to put a button
 /// on it - `Direct 0xff` and `LightShow 0xee` are mode-of-operation entries in
@@ -643,6 +659,17 @@ pub fn strip_command(
         }
     }
     writes
+}
+
+/// The logo class's mode byte for the name the app's config record carries.
+pub fn logo_mode_named(effect: &str) -> Option<u8> {
+    Some(match effect {
+        "Static" => 0x01,
+        "Breathing" => 0x02,
+        "Snake" => 0x03,
+        "Wave" => 0x04,
+        _ => return None,
+    })
 }
 
 /// The strip's effect by the name the app's config record carries for it.

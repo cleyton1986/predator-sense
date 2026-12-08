@@ -285,7 +285,15 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
     None
 }
 
-fn is_known(kind: DeviceKind, vendor: u16, product: u16) -> bool {
+/// Whether this machine's bar is the Darfon USB strip. False when the model is
+/// unknown, so no bar frame goes out on a chassis nobody measured.
+fn strip_chassis() -> bool {
+    crate::hardware::sysinfo::product_matches(predator_sense_protocol::dmi::DARFON_STRIP_MODELS)
+}
+
+/// `strip_chassis` splits the `a2xx` products from the logo: only there are
+/// they a bar. Everywhere else they stay cover-logo ids.
+fn is_known(kind: DeviceKind, vendor: u16, product: u16, strip_chassis: bool) -> bool {
     match kind {
         DeviceKind::Keyboard => {
             vendor == KEYBOARD_VENDOR
@@ -293,8 +301,14 @@ fn is_known(kind: DeviceKind, vendor: u16, product: u16) -> bool {
                     .iter()
                     .any(|&base| (base..base + 5).contains(&product))
         }
-        DeviceKind::Logo => vendor == LOGO_VENDOR && LOGO_PRODUCTS.contains(&product),
-        DeviceKind::Ring => vendor == RING_VENDOR && RING_PRODUCTS.contains(&product),
+        DeviceKind::Logo => {
+            vendor == LOGO_VENDOR
+                && (LOGO_PRODUCTS.contains(&product)
+                    || (!strip_chassis && RING_PRODUCTS.contains(&product)))
+        }
+        DeviceKind::Ring => {
+            strip_chassis && vendor == RING_VENDOR && RING_PRODUCTS.contains(&product)
+        }
     }
 }
 
@@ -310,14 +324,24 @@ fn vendor_usage_page(kind: DeviceKind) -> u16 {
 }
 
 fn find_hidraw_with_product(kind: DeviceKind) -> Option<(PathBuf, u16)> {
-    find_in_class(Path::new("/sys/class/hidraw"), Path::new("/dev"), kind)
+    find_in_class(
+        Path::new("/sys/class/hidraw"),
+        Path::new("/dev"),
+        kind,
+        strip_chassis(),
+    )
 }
 
 /// The walk of `class`, with the nodes reported under `dev`, so a test can
 /// plant the HID topology of a real chassis: which interfaces a device
 /// exposes, and which of them carries the vendor collection that takes the
 /// frames.
-fn find_in_class(class: &Path, dev: &Path, kind: DeviceKind) -> Option<(PathBuf, u16)> {
+fn find_in_class(
+    class: &Path,
+    dev: &Path,
+    kind: DeviceKind,
+    strip_chassis: bool,
+) -> Option<(PathBuf, u16)> {
     let entries = fs::read_dir(class).ok()?;
     let mut first: Option<(PathBuf, u16)> = None;
     for entry in entries.flatten() {
@@ -328,7 +352,7 @@ fn find_in_class(class: &Path, dev: &Path, kind: DeviceKind) -> Option<(PathBuf,
         let Some((vendor, product)) = parse_hid_id(&content) else {
             continue;
         };
-        if !is_known(kind, vendor, product) {
+        if !is_known(kind, vendor, product, strip_chassis) {
             continue;
         }
         let path = dev.join(entry.file_name());
@@ -453,13 +477,26 @@ fn strip_frames(
 /// bar those frames are at best ignored and at worst the logo's own per-lamp
 /// colour report (`darfon::BAR_CAPABLE_LOGO_PRODUCTS`, findings §23).
 fn strip_chip_node(chip: darfon::StripChip) -> Option<PathBuf> {
-    strip_chip_node_in(Path::new("/sys/class/hidraw"), Path::new("/dev"), chip)
+    strip_chip_node_in(
+        Path::new("/sys/class/hidraw"),
+        Path::new("/dev"),
+        chip,
+        strip_chassis(),
+    )
 }
 
 /// [`strip_chip_node`] over a planted sysfs tree, so a chassis with a logo chip
 /// that carries no bar is testable without one.
-fn strip_chip_node_in(class: &Path, dev: &Path, chip: darfon::StripChip) -> Option<PathBuf> {
-    let (path, product) = find_in_class(class, dev, chip_device(chip))?;
+fn strip_chip_node_in(
+    class: &Path,
+    dev: &Path,
+    chip: darfon::StripChip,
+    strip_chassis: bool,
+) -> Option<PathBuf> {
+    if !strip_chassis {
+        return None;
+    }
+    let (path, product) = find_in_class(class, dev, chip_device(chip), strip_chassis)?;
     chip.products().contains(&product).then_some(path)
 }
 
@@ -516,31 +553,6 @@ pub fn set_strip(
     Ok(())
 }
 
-/// The last frame the strip stored, read back with `HIDIOCGFEATURE`.
-///
-/// The device answers with exactly what it accepted - including the checksum
-/// it was given - which is what makes a frame's acceptance checkable without
-/// watching the light. Read-only; nothing here sends a report.
-pub fn strip_state() -> Option<[u8; darfon::FEATURE_LEN]> {
-    let path = find_hidraw(DeviceKind::Ring)?;
-    // `HIDIOCGFEATURE` is a read-write ioctl in the kernel's own definition,
-    // so the node has to be opened writable even though nothing is sent.
-    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-    let mut report = [0u8; darfon::WIRE_LEN];
-    let read = unsafe {
-        libc::ioctl(
-            std::os::fd::AsRawFd::as_raw_fd(&file),
-            crate::hardware::hid_rgb::hid_feature_ioctl(0x07, report.len()),
-            report.as_mut_ptr(),
-        )
-    };
-    if read < darfon::WIRE_LEN as libc::c_int {
-        return None;
-    }
-    let content = <[u8; darfon::FEATURE_LEN]>::try_from(&report[1..]).ok()?;
-    Some(content)
-}
-
 fn find_hidraw_direct_keyboard() -> Option<PathBuf> {
     find_hidraw_with_product(DeviceKind::Keyboard)
         .filter(|(_, product)| DIRECT_KEYBOARD_PRODUCTS.contains(product))
@@ -595,12 +607,6 @@ fn open_node(kind: DeviceKind, path: &std::path::Path) -> Result<File, String> {
                 &[&path.display().to_string(), &error.to_string()],
             )
         })
-}
-
-fn open(kind: DeviceKind) -> Result<(File, PathBuf), String> {
-    let path = find_hidraw(kind).ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
-    let file = open_node(kind, &path)?;
-    Ok((file, path))
 }
 
 fn send_sequence(
@@ -690,7 +696,7 @@ fn keyboard_reports(
         // panel, `0x01` the WASD zone. Sending the flag (`1` for a `MAG_*`
         // effect code) writes the WASD zone and leaves the rest of the board
         // showing its previous colour — measured through a camera on a
-        // PH18-73 on 2026-12-05 (`PH18-73-FINDINGS.md` §16).
+        // PH18-73 on 2026-12-05 (`docs/PH18-73-FINDINGS.md` §16).
         ColourSlot::Panel => 0x00,
     };
     let mut r4 = [0u8, 0x14, 0x00, slot, color.0, color.1, color.2, 0x00, 0];
@@ -843,7 +849,7 @@ enum LogoLayout {
 /// transcribed, and the device where a camera saw the layout work - asking
 /// green moved it from red-dominant `(85, 27, 33)` to green-dominant
 /// `(13, 49, 34)`, while the `Sunrex` frames left it red and only brighter
-/// (`PH18-73-FINDINGS.md` §15). Other Darfon logos may well speak this
+/// (`docs/PH18-73-FINDINGS.md` §15). Other Darfon logos may well speak this
 /// grammar; the day one reports it, it joins this list rather than replacing
 /// it, which is why the dispatch is a product test and not a blanket change.
 const CLASS_LAYOUT_LOGO_PRODUCTS: &[u16] = &[0xA01A];
@@ -945,6 +951,12 @@ fn logo_frames(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color:
     }
 }
 
+/// Whether the logo here has the `Snake` effect: watched on `0d62:a01a` only.
+pub fn logo_has_snake() -> bool {
+    find_hidraw_with_product(DeviceKind::Logo)
+        .is_some_and(|(_, product)| logo_layout(product) == LogoLayout::DarfonClass)
+}
+
 /// Applies a logo effect, or turns it off (`effect: None`).
 ///
 /// The grammar is chosen from the product id of the node actually opened, so a
@@ -972,11 +984,11 @@ mod tests {
     fn recognizes_every_documented_keyboard_generation() {
         for base in KEYBOARD_PRODUCT_BASES {
             for offset in 0..5u16 {
-                assert!(is_known(DeviceKind::Keyboard, KEYBOARD_VENDOR, base + offset));
+                assert!(is_known(DeviceKind::Keyboard, KEYBOARD_VENDOR, base + offset, true));
             }
         }
-        assert!(!is_known(DeviceKind::Keyboard, KEYBOARD_VENDOR, 0x0117)); // AcerUSBController, different device
-        assert!(!is_known(DeviceKind::Keyboard, 0x0D62, 0x666A)); // right PID, wrong vendor
+        assert!(!is_known(DeviceKind::Keyboard, KEYBOARD_VENDOR, 0x0117, true)); // AcerUSBController, different device
+        assert!(!is_known(DeviceKind::Keyboard, 0x0D62, 0x666A, true)); // right PID, wrong vendor
     }
 
     // Issues #44/#76 (G-911, PT14-51/Aethon 700): what that family's effects
@@ -1070,7 +1082,7 @@ mod tests {
             std::fs::write(dir.join("device/uevent"), uevent).unwrap();
             std::fs::write(dir.join("device/report_descriptor"), page).unwrap();
         }
-        let found = find_in_class(&class, &dev, DeviceKind::Keyboard).expect("a keyboard interface");
+        let found = find_in_class(&class, &dev, DeviceKind::Keyboard, false).expect("a keyboard interface");
         assert_eq!(found.0, dev.join("hidraw3"));
         assert_eq!(found.1, 0x867B);
         std::fs::remove_dir_all(&root).ok();
@@ -1099,7 +1111,7 @@ mod tests {
 
     #[test]
     fn the_colour_slot_fix_reproduces_the_frame_the_camera_saw_work() {
-        // The frame whose whole-board effect is shown in PH18-73-FINDINGS.md
+        // The frame whose whole-board effect is shown in docs/PH18-73-FINDINGS.md
         // §16, byte for byte: `14 00 00 00 ff 00 00` plus `!sum`.
         let reports = keyboard_reports(KeyboardEffect::Static, 100, 0, false, (0, 0xFF, 0), false, keyboard_quirks(0x867B));
         // checksum: 0x14 + 0xFF wraps to 0x13, complement 0xEC
@@ -1244,9 +1256,9 @@ mod tests {
     #[test]
     fn recognizes_every_documented_logo_generation() {
         for product in LOGO_PRODUCTS {
-            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product));
+            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product, true));
         }
-        assert!(!is_known(DeviceKind::Logo, LOGO_VENDOR, 0xBA50));
+        assert!(!is_known(DeviceKind::Logo, LOGO_VENDOR, 0xBA50, true));
     }
 
     #[test]
@@ -1385,12 +1397,28 @@ mod tests {
         // split both were `Logo`, so the lookup returned whichever device the
         // kernel listed first and a logo write could land on the strip.
         for product in darfon::LOGO_PRODUCTS {
-            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product), "{product:#06x}");
-            assert!(!is_known(DeviceKind::Ring, LOGO_VENDOR, *product), "{product:#06x}");
+            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product, true), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Ring, LOGO_VENDOR, *product, true), "{product:#06x}");
         }
         for product in darfon::RING_PRODUCTS {
-            assert!(is_known(DeviceKind::Ring, RING_VENDOR, *product), "{product:#06x}");
-            assert!(!is_known(DeviceKind::Logo, RING_VENDOR, *product), "{product:#06x}");
+            assert!(is_known(DeviceKind::Ring, RING_VENDOR, *product, true), "{product:#06x}");
+            assert!(!is_known(DeviceKind::Logo, RING_VENDOR, *product, true), "{product:#06x}");
+        }
+    }
+
+    #[test]
+    fn off_the_strip_chassis_an_a2xx_is_still_a_logo_and_there_is_no_bar() {
+        for product in darfon::RING_PRODUCTS {
+            assert!(is_known(DeviceKind::Logo, LOGO_VENDOR, *product, false));
+            assert!(!is_known(DeviceKind::Ring, RING_VENDOR, *product, false));
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let class = scratch.path().join("class");
+        let dev = scratch.path().join("dev");
+        plant_interface(&class, &dev, "hidraw1", 0xA21A, STRIP_PAGE);
+        plant_interface(&class, &dev, "hidraw3", 0xA01A, STRIP_PAGE);
+        for chip in [darfon::StripChip::Strip, darfon::StripChip::Logo] {
+            assert_eq!(strip_chip_node_in(&class, &dev, chip, false), None);
         }
     }
 
@@ -1433,7 +1461,7 @@ mod tests {
         plant_interface(&class, &dev, "hidraw6", 0xA21A, OTHER_PAGE);
         let wanted = plant_interface(&class, &dev, "hidraw5", 0xA21A, STRIP_PAGE);
         assert_eq!(
-            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            find_in_class(&class, &dev, DeviceKind::Ring, true).map(|(path, _)| path),
             Some(wanted),
             "the node whose feature reports the device answers"
         );
@@ -1448,10 +1476,10 @@ mod tests {
         let dev = scratch.path().join("dev");
         let only = plant_interface(&class, &dev, "hidraw2", 0xBA51, OTHER_PAGE);
         assert_eq!(
-            find_in_class(&class, &dev, DeviceKind::Logo).map(|(path, _)| path),
+            find_in_class(&class, &dev, DeviceKind::Logo, true).map(|(path, _)| path),
             Some(only)
         );
-        assert_eq!(find_in_class(&class, &dev, DeviceKind::Ring), None);
+        assert_eq!(find_in_class(&class, &dev, DeviceKind::Ring, true), None);
     }
 
     #[test]
@@ -1467,12 +1495,12 @@ mod tests {
         plant_interface(&class, &dev, "hidraw1", 0xA21A, STRIP_PAGE);
         let logo_only = plant_interface(&class, &dev, "hidraw2", 0xBA51, STRIP_PAGE);
         assert_eq!(
-            strip_chip_node_in(&class, &dev, darfon::StripChip::Strip),
-            find_in_class(&class, &dev, DeviceKind::Ring).map(|(path, _)| path),
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Strip, true),
+            find_in_class(&class, &dev, DeviceKind::Ring, true).map(|(path, _)| path),
             "the strip chip is addressed as before"
         );
         assert_eq!(
-            strip_chip_node_in(&class, &dev, darfon::StripChip::Logo),
+            strip_chip_node_in(&class, &dev, darfon::StripChip::Logo, true),
             None,
             "the `BA51` node is a logo, not a bar: {logo_only:?}"
         );
@@ -1484,7 +1512,7 @@ mod tests {
         plant_interface(&class2, &dev2, "hidraw1", 0xA21A, STRIP_PAGE);
         let bar_capable = plant_interface(&class2, &dev2, "hidraw3", 0xA01A, STRIP_PAGE);
         assert_eq!(
-            strip_chip_node_in(&class2, &dev2, darfon::StripChip::Logo),
+            strip_chip_node_in(&class2, &dev2, darfon::StripChip::Logo, true),
             Some(bar_capable)
         );
     }
@@ -1560,80 +1588,5 @@ mod tests {
             darfon::StripChip::Strip.products(),
             darfon::StripChip::Logo.products()
         );
-    }
-
-    /// The same lookup, sequence and read-back against the real device.
-    ///
-    /// Deliberately `#[ignore]`: on any machine without the strip there is
-    /// nothing to assert, and a passing absence would be worse than no test -
-    /// so it *fails* where there is no device, and is only run where someone
-    /// means it: `cargo test -- --ignored` on the laptop. It writes the strip
-    /// off, checks the device echoes the frame it was given, then puts back
-    /// the frame it found there first.
-    /// A byte string for the failure message only.
-    fn hex(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join("")
-    }
-
-    /// The two hardware cells below write the same node, and the device's
-    /// read-back answers with the last frame stored - so two cells running
-    /// concurrently (surefire's cousin: cargo's default test threads) each read
-    /// back the other's bytes and both fail. That is exactly what happened on
-    /// the first run of this pair. Guarded here rather than by asking everyone
-    /// to remember `--test-threads=1`.
-    static STRIP_CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
-    fn the_real_strip_echoes_the_drivers_own_frame_shape() {
-        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The dynamic effects the page offers go out in the shape the vendor
-        // one frame shape for every mode (see darfon::StripEffect for the
-        // corrected numbering); the device stores what it is handed either way.
-        let frame = darfon::effect_frame(0x01, 60, darfon::StripEffect::Snake);
-        assert_eq!(frame[5], 0x08);
-    }
-
-    #[test]
-    #[ignore = "drives a real 0d62 strip: cargo test -- --ignored, on the machine that has one"]
-    fn the_real_strip_takes_the_sequence_and_echoes_it() {
-        let _serial = STRIP_CELL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = strip_state().expect("no strip reachable on this machine");
-        let sent = darfon::strip_command(darfon::StripLight::All, darfon::StripEffect::Off, 0, (0, 0, 0));
-        set_strip(darfon::StripLight::All, darfon::StripEffect::Off, 0, 0, 0, 0)
-            .expect("the strip refused the sequence");
-        let after = strip_state().expect("the strip stopped answering reads");
-        // `strip_state` reads the strip chip, so the frame to compare against is
-        // that group's last report - not the sequence's, which now ends on the
-        // other node.
-        let last = sent
-            .iter()
-            .find(|write| write.chip == darfon::StripChip::Strip)
-            .expect("no strip-chip group in the command")
-            .frames
-            .last()
-            .unwrap();
-        assert!(
-            darfon::read_back_matches(last, &after),
-            "wrote {}, device stores {} - the last report of the sequence \
-             should be what comes back",
-            hex(last),
-            hex(&after)
-        );
-        // Put the machine back as found: the slot held a frame, so send it.
-        let (file, path) = open(DeviceKind::Ring).expect("the node disappeared");
-        let mut report = [0u8; REPORT_LEN];
-        report[1..].copy_from_slice(&before);
-        crate::hardware::hid_rgb::set_feature(&file, &mut report).unwrap_or_else(|error| {
-            panic!(
-                "could not restore {} on {}: {error}",
-                hex(&before),
-                path.display()
-            )
-        });
     }
 }

@@ -140,6 +140,7 @@ impl Machine {
                 // a chassis with a node for each Darfon strip chip can address
                 // its bars separately.
                 bar_chips: crate::hardware::light_bar::strip_has_two_chips(),
+                logo_snake: crate::hardware::magic_rgb::logo_has_snake(),
                 four_zone,
                 // From its capability report, as answered when the page was built.
                 cover_logo_effects: lighting::cover_logo_effects(),

@@ -110,6 +110,25 @@ struct Config {
     /// the WMI node has no strip to find, so this does nothing there.
     #[serde(default)]
     light_bar: Option<SavedLightBar>,
+    /// The GUI's record of the 2024+ cover logo (`magic_rgb_logo`), written
+    /// again after the USB strip's replay: the rear bar shares its lamps.
+    #[serde(default)]
+    magic_rgb_logo: Option<SavedMagicLogo>,
+}
+
+/// The fields of the GUI's `MagicRgbLogoState` the replay needs.
+#[derive(Debug, Default, Deserialize)]
+struct SavedMagicLogo {
+    #[serde(default)]
+    effect: Option<String>,
+    #[serde(default)]
+    brightness: u8,
+    #[serde(default)]
+    red: u8,
+    #[serde(default)]
+    green: u8,
+    #[serde(default)]
+    blue: u8,
 }
 
 /// The fields of the GUI's `LightBarState` the replay needs. The mode stays a
@@ -171,6 +190,7 @@ impl Default for Config {
             predator_key_command: String::new(),
             magic_rgb_keyboard: None,
             light_bar: None,
+            magic_rgb_logo: None,
         }
     }
 }
@@ -2612,6 +2632,50 @@ fn send_strip_frames(
     Ok(written)
 }
 
+/// The saved cover logo as the reports of its class, or `None` without a
+/// record this can spell.
+fn logo_frames_to_replay(config: &Config) -> Option<Vec<[u8; darfon::FEATURE_LEN]>> {
+    let saved = config.magic_rgb_logo.as_ref()?;
+    match saved.effect.as_deref() {
+        Some(effect) if saved.brightness > 0 => Some(darfon::logo_command(
+            darfon::logo_mode_named(effect)?,
+            saved.brightness,
+            (saved.red, saved.green, saved.blue),
+        )),
+        _ => Some(darfon::logo_command(darfon::LOGO_MODE_OFF, 0, (0, 0, 0))),
+    }
+}
+
+/// Writes the logo again where the bar's replay reached its lamps.
+fn reapply_darfon_logo(config: &Config, light: darfon::StripLight, logger: &mut Logger) {
+    if !light.touches_logo() {
+        return;
+    }
+    let (Some(frames), Some(node)) = (
+        logo_frames_to_replay(config),
+        find_darfon_chip(darfon::StripChip::Logo),
+    ) else {
+        return;
+    };
+    let written = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&node)
+        .map_err(|error| error.to_string())
+        .and_then(|file| {
+            for content in &frames {
+                std::thread::sleep(sunrex::REPORT_GAP);
+                let mut report = vec![0u8; darfon::WIRE_LEN];
+                report[1..].copy_from_slice(content);
+                set_feature(&file, &mut report).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+    if let Err(error) = written {
+        logger.error(format!("Restauração do logo falhou em {}: {error}", node.display()));
+    }
+}
+
 /// Puts the saved look back on the USB strip at login and on resume, from the
 /// GUI's record. This is the light that keeps cycling from boot until an
 /// effect frame stops it - a colour write cannot do it - so a chassis whose
@@ -2619,11 +2683,17 @@ fn send_strip_frames(
 /// boot (issue #106). Nothing happens where there is no strip or no record,
 /// and a failed write is retried like the other restores.
 fn reapply_darfon_strip(config_path: &Path, logger: &mut Logger) {
+    // Other chassis carry the same Darfon chips as a cover logo only.
+    if !predator_sense_protocol::dmi::product_matches(
+        predator_sense_protocol::dmi::DARFON_STRIP_MODELS,
+    ) {
+        return;
+    }
     let config = load_config(config_path);
     let Some(saved) = config.light_bar.as_ref() else {
         return;
     };
-    let Some(effect) = darfon::effect_named(&saved.mode) else {
+    let Some(effect) = darfon::effect_named(&saved.mode).map(darfon::StripEffect::shown) else {
         logger.debug(format!(
             "Faixa USB: o modo {} não tem gravação na faixa; nada a restaurar",
             saved.mode
@@ -2654,6 +2724,7 @@ fn reapply_darfon_strip(config_path: &Path, logger: &mut Logger) {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
+                reapply_darfon_logo(&config, light, logger);
                 return;
             }
             Err(error) => last_error = Some(error),
@@ -3430,6 +3501,27 @@ mod tests {
             "the record the Lighting page writes is the one login replays"
         );
         assert_eq!(saved.brightness, 0);
+    }
+
+    #[test]
+    fn the_saved_logo_is_replayed_as_its_record_says() {
+        let config = |json| serde_json::from_str::<Config>(json).unwrap();
+        let lit = config(
+            r#"{"magic_rgb_logo": {"effect": "Static", "brightness": 60, "speed": 0,
+                "red": 1, "green": 2, "blue": 3}}"#,
+        );
+        assert_eq!(
+            logo_frames_to_replay(&lit),
+            Some(darfon::logo_command(0x01, 60, (1, 2, 3)))
+        );
+        let off = config(r#"{"magic_rgb_logo": {"effect": null, "brightness": 60}}"#);
+        assert_eq!(
+            logo_frames_to_replay(&off),
+            Some(darfon::logo_command(darfon::LOGO_MODE_OFF, 0, (0, 0, 0)))
+        );
+        assert_eq!(logo_frames_to_replay(&config("{}")), None);
+        assert!(!darfon::StripLight::FrontStrip.touches_logo());
+        assert!(darfon::StripLight::RearBar.touches_logo());
     }
 
     #[test]

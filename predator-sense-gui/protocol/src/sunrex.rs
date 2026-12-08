@@ -111,7 +111,7 @@ pub fn descriptor_usage_page(descriptor: &[u8]) -> Option<u16> {
 /// and effect frames to `0xFF89` — measured through a camera on 2026-12-05, the
 /// `0xFF02` colour frame alone already repaints the whole board, and the extra
 /// `0xFF89` frames change nothing observable, so they are documented in
-/// `PH18-73-FINDINGS.md` §16 instead of being sent here.
+/// `docs/PH18-73-FINDINGS.md` §16 instead of being sent here.
 ///
 /// Scales the 0-100 % the app uses to the driver's 0..=0x32.
 pub fn brightness_byte(brightness_pct: u8) -> u8 {

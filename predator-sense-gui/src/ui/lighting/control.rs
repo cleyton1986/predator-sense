@@ -661,6 +661,7 @@ impl ControlPane {
             bar_speed: self.facts.bar_speed,
             zones: self.facts.zones,
             bar_chips: self.facts.bar_chips,
+            logo_snake: self.facts.logo_snake,
             four_zone: self.facts.four_zone.clone(),
             cover_logo_effects: self.facts.cover_logo_effects.clone(),
             audio_sync_on: self.audio_sync_on.get(),

@@ -712,24 +712,14 @@ static struct quirk_entry quirk_acer_predator_phn16_73 = {
  * `Lighting: {keyboard, magkey, infinitering, milkyway, mculogo, interactive,
  * DynamicLighting}`.
  *
- * Measured on a PH18-73 (BIOS V1.54) on 2026-12-04: mainline acer-wmi already
- * binds this board - it exposes the `acer` hwmon with `fan1_input`/`fan2_input`
- * and `/sys/firmware/acpi/platform_profile` with all five profiles - and the
- * WMID_GUID4 get-gaming-kb-backlight method answers with a real payload (a
- * third-party driver on that machine reads `0,0,1,0,0,174,199` and
- * `00aec7,00aec7,00aec7,000000,1` out of it). What this chassis lacks is the
- * `/dev/acer-gkbbl-0` node this quirk creates, and a *writable* `turbo_state`:
- * mainline only offers a read-only `…/acer-wmi/turbo_sense/turbo_state`
- * (mode 0444).
+ * Measured on a PH18-73 (BIOS V1.54), see docs/PH18-73-FINDINGS.md: the
+ * WMID_GUID4 get-gaming-kb-backlight method answers with a real payload, and
+ * with this quirk Turbo and PWM fan control were seen working (section 28).
+ * The four-zone write is accepted and has no visible effect on this chassis.
  *
- * Deliberately no `.lightbar_zones` and no `.lightbar_erm2`: the rear light on
- * this chassis is not behind WMI at all, it is the USB strip `0d62:a21a`, which
- * userspace drives through `hardware::light_bar`'s UsbStrip transport.
- *
- * EXPERIMENTAL on this exact model: turbo, PWM fan control and the four-zone
- * payload format are taken from the PHN16-73 sibling plus the live read of the
- * method above. The methods exist here; none of them has been watched working
- * on hardware yet.
+ * Deliberately no .lightbar_zones and no .lightbar_erm2: the light bar here is
+ * not behind WMI at all, it is the Darfon USB strip, which userspace drives
+ * through hardware::light_bar's UsbStrip transport.
  */
 static struct quirk_entry quirk_acer_predator_ph18_73 = {
 	.turbo = 1,

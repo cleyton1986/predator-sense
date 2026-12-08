@@ -522,7 +522,7 @@ fn format_detection(summary: &DetectionSummary, out: &mut String) {
     if summary.rear_bar_node.is_some() && summary.rear_bar_node == summary.logo_node {
         // Not a duplicate line: on this chassis one Darfon chip carries the lid
         // logo *and* the rear bar, while the front strip is a second chip
-        // (`PH18-73-FINDINGS.md` §23). Saying so beats a reader assuming a bug.
+        // (`docs/PH18-73-FINDINGS.md` §23). Saying so beats a reader assuming a bug.
         let _ = writeln!(
             out,
             "    (the rear bar and the cover logo share that node and its lamp zone 0x01 - one light group: a colour written for one paints both; the front strip is a different chip)"

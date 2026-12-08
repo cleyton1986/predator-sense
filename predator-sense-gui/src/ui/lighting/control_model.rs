@@ -326,6 +326,8 @@ pub struct Facts {
     /// The USB bar reaches two Darfon chips on this machine, so the page can
     /// address one bar without the other (`light_bar::strip_has_two_chips`).
     pub bar_chips: bool,
+    /// The Darfon logo has `Snake` (`magic_rgb::logo_has_snake`).
+    pub logo_snake: bool,
     /// The four-zone keyboard's, where there is one.
     pub four_zone: FourZoneFacts,
     /// The ENE logo's effects, of `lighting::COVER_LOGO_EFFECTS`, where there is one: those
@@ -346,6 +348,8 @@ pub struct Context {
     /// The USB bar reaches both Darfon chips here, so the page shows which bar a
     /// setting addresses (`Facts::bar_chips`).
     pub bar_chips: bool,
+    /// The Darfon logo has `Snake` (`Facts::logo_snake`).
+    pub logo_snake: bool,
     /// The four-zone keyboard's, where there is one.
     pub four_zone: FourZoneFacts,
     /// The ENE logo's effects (`Facts::cover_logo_effects`).
@@ -423,6 +427,7 @@ pub fn tiles(light: PreviewLight, cx: &Context) -> Vec<Tile> {
         PreviewLight::Logo => match cx.hw().logo {
             Some(LogoKind::Darfon) => MAGIC_LOGO_EFFECTS
                 .into_iter()
+                .filter(|effect| cx.logo_snake || *effect != LogoEffect::Snake)
                 .map(Some)
                 .chain([None])
                 .map(Tile::MagicLogo)
@@ -562,9 +567,9 @@ pub const BAR_DIRECTIONS: [DirectionOption; 2] = [
 ];
 
 /// Which of a Darfon chassis's two USB bars a setting addresses. Offered only
-/// where the machine answers on both chips (`PH18-73-FINDINGS.md` §23): the
-/// front strip and hand rest sit on the strip chip at zone `0x01`, the bar along
-/// the rear edge on the logo chip at its whole-bar selector `0x5D`.
+/// where the machine answers on both chips (`docs/PH18-73-FINDINGS.md` §34):
+/// the front strip and hand rest sit on the strip chip at zone `0x01`, the bar
+/// along the rear edge on the logo chip at its lamp zone `0x01`.
 pub const BAR_CHIPS: [DirectionOption; 3] = [
     DirectionOption {
         value: crate::hardware::light_bar::STRIP_BOTH,
@@ -1292,6 +1297,7 @@ mod tests {
             bar_speed: (0, 5),
             zones: true,
             bar_chips: false,
+            logo_snake: false,
             four_zone: FourZoneFacts::default(),
             cover_logo_effects: crate::hardware::lighting::COVER_LOGO_EFFECTS.to_vec(),
             audio_sync_on: false,
@@ -2106,7 +2112,13 @@ mod tests {
 
     #[test]
     fn the_logos_offer_what_their_pages_offered() {
-        let darfon = tiles(PreviewLight::Logo, &logo(LogoKind::Darfon));
+        let mut plain = logo(LogoKind::Darfon);
+        assert!(
+            !tiles(PreviewLight::Logo, &plain).contains(&Tile::MagicLogo(Some(LogoEffect::Snake))),
+            "Snake was watched on 0d62:a01a only"
+        );
+        plain.logo_snake = true;
+        let darfon = tiles(PreviewLight::Logo, &plain);
         assert_eq!(
             darfon,
             [

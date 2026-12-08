@@ -2624,6 +2624,11 @@ pub mod dmi {
     /// confirmed the byte on real hardware.
     pub const COOLBOOST_EC_MODELS: &[&str] = &["PH315-54"];
 
+    /// Chassis whose light bar is the Darfon USB strip, measured on hardware
+    /// (issue #106). The USB ids alone do not say so: other chassis carry the
+    /// same chips as a cover logo, so bar frames go out only on this list.
+    pub const DARFON_STRIP_MODELS: &[&str] = &["PH18-73"];
+
     /// True when `product_name` names one of `models`.
     ///
     /// Model codes are compared as whole whitespace-separated words, so
@@ -2734,6 +2739,15 @@ mod dmi_tests {
     #[test]
     fn any_listed_model_matches() {
         assert!(dmi::matches_model("Nitro AN515-58", &["PH16-71", "AN515-58"]));
+    }
+
+    #[test]
+    fn the_usb_strip_is_only_the_ph18_73s() {
+        let listed = |name| dmi::matches_model(name, dmi::DARFON_STRIP_MODELS);
+        assert!(listed("Predator PH18-73"));
+        for other in ["", "Predator PH18-72", "Predator PH18-73X", "Predator PH315-54"] {
+            assert!(!listed(other), "{other}");
+        }
     }
 
     #[test]
