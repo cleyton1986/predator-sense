@@ -4862,12 +4862,6 @@ static int acer_thermal_profile_change(void)
 		u64 on_AC;
 		acpi_status status;
 
-		err = ec_read(ACER_PREDATOR_V4_THERMAL_PROFILE_EC_OFFSET,
-			      &current_tp);
-
-		if (err < 0)
-			return err;
-
 		/* Check power source */
 		status = WMI_gaming_execute_u64(
 			ACER_WMID_GET_GAMING_SYS_INFO_METHODID,
@@ -4884,12 +4878,29 @@ static int acer_thermal_profile_change(void)
 		next_in_cycle = acer_mode_cycle_next(on_AC != 0);
 		if (next_in_cycle >= 0) {
 			tp = ((u32)next_in_cycle << 8) |
-			     ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET_WMI;
+				ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET_WMI;
 			goto apply;
 		}
 
+		/*
+		* Use the same profile readback interface as platform_profile.
+		* The legacy EC value may not reflect the active firmware profile
+		* on newer Predator models.
+		*/
+		#if RTLNX_VER_MIN(6, 14, 0)
+		err = WMID_gaming_get_misc_setting(
+			ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, &current_tp);
+		if (err)
+			return err;
+		#else
+		err = ec_read(ACER_PREDATOR_V4_THERMAL_PROFILE_EC_OFFSET,
+					&current_tp);
+		if (err < 0)
+			return err;
+		#endif
+
 		switch (current_tp) {
-		case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
+		case ACER_PP_TURBO:
 			if (!on_AC)
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED_WMI;
 			else if (cycle_gaming_thermal_profile)
@@ -4897,13 +4908,13 @@ static int acer_thermal_profile_change(void)
 			else
 				tp = last_non_turbo_profile;
 			break;
-		case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
+		case ACER_PP_PERFORMANCE:
 			if (!on_AC)
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED_WMI;
 			else
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO_WMI;
 			break;
-		case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
+		case ACER_PP_BALANCED:
 			if (!on_AC)
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO_WMI;
 			else if (cycle_gaming_thermal_profile)
@@ -4911,7 +4922,7 @@ static int acer_thermal_profile_change(void)
 			else
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO_WMI;
 			break;
-		case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
+		case ACER_PP_QUIET:
 			if (!on_AC)
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED_WMI;
 			else if (cycle_gaming_thermal_profile)
@@ -4919,7 +4930,7 @@ static int acer_thermal_profile_change(void)
 			else
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO_WMI;
 			break;
-		case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
+		case ACER_PP_ECO:
 			if (!on_AC)
 				tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED_WMI;
 			else if (cycle_gaming_thermal_profile)
