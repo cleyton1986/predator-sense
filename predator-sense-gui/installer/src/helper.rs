@@ -1827,7 +1827,9 @@ fn apply_cpu_profile_with(
 
     let writes = cpu_profile_writes(request, &context);
     for update in writes {
-        if let Err(error) = write(update.label, &update.value, &update.path) {
+        if let Err(error) = require_offered_epp(request, &update)
+            .and_then(|()| write(update.label, &update.value, &update.path))
+        {
             return Err(rollback_error(error, &context, &snapshot, write));
         }
     }
@@ -1849,7 +1851,13 @@ fn preflight_cpu_profile(sysfs: &Path, request: CpuProfileRequest) -> AppResult<
 
         if let Some(epp) = request.epp {
             require_attribute(policy, ENERGY_PREFERENCE)?;
-            if epp != EnergyPreference::RawPerformance {
+            // amd-pstate lists only "performance" while the performance policy
+            // is on, so a list read there says nothing about the policy being
+            // switched to. `require_offered_epp` checks it after the switch.
+            let leaving_performance = request.governor != CpuGovernor::Performance
+                && read_attr("scaling-governor", &policy.join(SCALING_GOVERNOR))?
+                    == CpuGovernor::Performance.as_str();
+            if epp != EnergyPreference::RawPerformance && !leaving_performance {
                 validate_available_value(
                     "EPP",
                     epp.as_str(),
@@ -1874,6 +1882,23 @@ fn preflight_cpu_profile(sysfs: &Path, request: CpuProfileRequest) -> AppResult<
         no_turbo_path,
         min_perf_path,
     })
+}
+
+/// The EPP check again, against the list as it stands right before the write.
+fn require_offered_epp(request: CpuProfileRequest, update: &CpuWrite) -> AppResult {
+    match request.epp {
+        Some(epp)
+            if update.path.ends_with(ENERGY_PREFERENCE)
+                && epp != EnergyPreference::RawPerformance =>
+        {
+            validate_available_value(
+                "EPP",
+                epp.as_str(),
+                &update.path.with_file_name(AVAILABLE_ENERGY_PREFERENCES),
+            )
+        }
+        _ => Ok(()),
+    }
 }
 
 fn require_attribute(policy: &Path, attribute: &str) -> AppResult {
@@ -2991,6 +3016,127 @@ mod tests {
             );
         }
         assert_eq!(read(fixture.path(), INTEL_PSTATE_MIN_PERF), "17");
+    }
+
+    const AMD_PREFERENCES: &str = "default performance balance_performance balance_power power";
+
+    /// amd-pstate in active mode: while the performance policy is on, the list
+    /// of preferences holds only "performance", any other write is EBUSY and
+    /// the preference itself is forced to "performance".
+    fn amd_pstate_write(label: &str, value: &str, path: &Path) -> AppResult {
+        let policy = path.parent().unwrap();
+        let file = path.file_name().and_then(|name| name.to_str());
+        if file == Some(ENERGY_PREFERENCE)
+            && value != "performance"
+            && read_attr(label, &policy.join(SCALING_GOVERNOR))? == "performance"
+        {
+            return Err(fail(format!("{label}: Device or resource busy")));
+        }
+        write_attr(label, value, path)?;
+        if file == Some(SCALING_GOVERNOR) {
+            let offered = if value == "performance" {
+                write_attr(label, "performance", &policy.join(ENERGY_PREFERENCE))?;
+                "performance"
+            } else {
+                AMD_PREFERENCES
+            };
+            write_attr(label, offered, &policy.join(AVAILABLE_ENERGY_PREFERENCES))?;
+        }
+        Ok(())
+    }
+
+    /// Two amd-pstate policies left in the performance policy.
+    fn amd_in_performance(root: &Path) {
+        for index in 0..=1 {
+            policy(root, index, "amd-pstate-epp", true);
+            let governor = root.join(format!(
+                "devices/system/cpu/cpufreq/policy{index}/{SCALING_GOVERNOR}"
+            ));
+            amd_pstate_write("setup", "performance", &governor).unwrap();
+        }
+    }
+
+    fn assert_policies(root: &Path, governor: &str, epp: &str) {
+        for index in 0..=1 {
+            let base = format!("devices/system/cpu/cpufreq/policy{index}");
+            assert_eq!(read(root, &format!("{base}/{SCALING_GOVERNOR}")), governor);
+            assert_eq!(read(root, &format!("{base}/{ENERGY_PREFERENCE}")), epp);
+        }
+    }
+
+    fn cpu_request(governor: CpuGovernor, epp: EnergyPreference) -> CpuProfileRequest {
+        CpuProfileRequest {
+            governor,
+            epp: Some(epp),
+            no_turbo: None,
+            min_perf_pct: None,
+        }
+    }
+
+    /// Issue #114: Balanced could not be reached from Performance, because the
+    /// EPP was checked against the list of the policy being left.
+    #[test]
+    fn amd_pstate_leaves_the_performance_policy_and_comes_back() {
+        let fixture = TempDir::new().unwrap();
+        amd_in_performance(fixture.path());
+        let balanced = cpu_request(CpuGovernor::Powersave, EnergyPreference::BalancePerformance);
+        let performance = cpu_request(CpuGovernor::Performance, EnergyPreference::Performance);
+
+        for _ in 0..2 {
+            apply_cpu_profile_with(fixture.path(), balanced, &mut amd_pstate_write).unwrap();
+            assert_policies(fixture.path(), "powersave", "balance_performance");
+            apply_cpu_profile_with(fixture.path(), performance, &mut amd_pstate_write).unwrap();
+            assert_policies(fixture.path(), "performance", "performance");
+        }
+    }
+
+    #[test]
+    fn an_epp_still_missing_after_the_governor_switch_is_not_written() {
+        let fixture = TempDir::new().unwrap();
+        amd_in_performance(fixture.path());
+        let request = cpu_request(CpuGovernor::Powersave, EnergyPreference::Power);
+        let mut epp_writes = Vec::new();
+
+        let error = apply_cpu_profile_with(fixture.path(), request, &mut |label, value, path| {
+            if path.ends_with(ENERGY_PREFERENCE) {
+                epp_writes.push(value.to_string());
+            }
+            amd_pstate_write(label, value, path)?;
+            // A kernel whose powersave list has no "power".
+            if path.ends_with(SCALING_GOVERNOR) && value == "powersave" {
+                let list = path.with_file_name(AVAILABLE_ENERGY_PREFERENCES);
+                write_attr(label, "performance balance_performance", &list)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(error.contains("EPP 'power' is not available"), "{error}");
+        assert!(
+            error.contains("rolling back CPU profile succeeded"),
+            "{error}"
+        );
+        assert!(!epp_writes.contains(&"power".to_string()));
+        assert_policies(fixture.path(), "performance", "performance");
+    }
+
+    #[test]
+    fn an_unavailable_epp_is_rejected_before_any_write_outside_performance() {
+        let fixture = TempDir::new().unwrap();
+        policy(fixture.path(), 0, "amd-pstate-epp", true);
+        write(
+            fixture.path(),
+            "devices/system/cpu/cpufreq/policy0/energy_performance_available_preferences",
+            "performance",
+        );
+        let request = cpu_request(CpuGovernor::Powersave, EnergyPreference::Power);
+
+        let error = apply_cpu_profile_with(fixture.path(), request, &mut |_, _, path| {
+            panic!("wrote {}", path.display())
+        })
+        .unwrap_err();
+
+        assert!(error.contains("EPP 'power' is not available"), "{error}");
     }
 
     #[test]
