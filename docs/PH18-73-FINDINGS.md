@@ -719,7 +719,7 @@ plus, for the animated ones, `mov BYTE PTR [rbp-0x1e],0x5`. The shared tail at
 [rbp-0x26],r15b`) and calls `hid_send_feature_report` at `0x180002c51` with
 `r8d = 9`.
 
-Decoding the table (script: `scripts-dllringswitch.py` in the scratch dir) gives:
+Decoding the table gives:
 
 ```
 selector 0x01 -> id 0x01 STATIC        0x57 -> 0x57 SNAKE      0x5f -> 0x5f PINGPONG
@@ -815,7 +815,7 @@ at all, and both were measured rather than guessed.
 
 Also measured here, as a limitation of my own testing rather than of the app:
 this build maps no main window over plain X11 on this machine - not under
-`Xvfb` (with `GSK_RENDERER=cairo`), not through an X11-forwarded ssh session -
+`Xvfb` (with `GSK_RENDERER=cairo`), not through a forwarded X11 session -
 while it maps normally on the Wayland session. The process starts, holds ~93 MB
 and idles at ~1 %, and only GTK's 1x1 utility windows appear. So headless
 click-through testing is not available to me on this box, and the interaction
@@ -974,7 +974,7 @@ The device gives three kinds of answer, and only one of them is a light:
 the ring stores and echoes what was written (acceptance), the logo and keyboard
 answer a fixed status report (nothing), and the only place "did it glow, in what
 colour, does it animate" is observable is optically. So the lid of the notebook
-was put in front of mid's built-in webcam (`/dev/video0`, 1280x720)
+was put in front of a second computer's webcam (`/dev/video0`, 1280x720)
 and frames were read as numbers.
 
 Method, and the one thing that had to be fixed before any number meant
@@ -1037,7 +1037,7 @@ re-compared after every arm, not just at the end:
 | panel checksum law `!sum` → `0xFF - sum(first 6)` | the frame law shared with the strip | killed |
 
 **The first run of this harness was void and is recorded as void.** Its
-`restore()` copied from `$HOME/claude-scratch/.../predator-sense/...`, a path
+`restore()` copied from a scratch directory, a path
 that exists on the machine the script was *written* on, not on the machine it was
 *run* on. Every `cp` failed, the guard still compared a non-existent file (so
 "mutation applied" was true by accident), and arms 2-5 stacked on top of arm 1's
@@ -1296,10 +1296,6 @@ was discarded and re-gated. Two things came out of that:
   baseline that established a signal is not the same arm. With the four-frame
   shape restored, zone `0x01` on `0d62:a21a` measured **7,124 px** against a
   nothing-written control of **129 px**.
-- sshd on the notebook's own machine began refusing the key exchange outright
-  (`kex_exchange_identification: read: Connection reset by peer`) after the sweep
-  opened ~200 separate connections in two minutes. The box pings fine. All probe
-  scripts now multiplex over one `ControlPath` socket with a bounded retry.
 
 **The attribution run** (`rear2.py`, one address painted one colour, on/off
 interleaved, phase means differenced; control floor 129 px, positive 7,124 px):
@@ -1534,7 +1530,7 @@ which `--diagnose-lighting --probe` does (it opens read-only and writes nothing)
   **`ModeKeyLED`** (`ec_lighting::target_name`).
 
 **Can our rule win? Measured, no.** A temporary rule added after ASense's
-(`99-tmp-predator-ec-test.rules`, `OWNER="subes", GROUP="input", MODE="0660"`), a
+(`99-tmp-predator-ec-test.rules`, `OWNER="<user>", GROUP="input", MODE="0660"`), a
 `udevadm control --reload-rules` and a change event scoped to that one device
 left the node `crw------- root:root` and `open()` still `EACCES`. The file was
 removed, reloaded and the state confirmed identical to before, so the experiment
@@ -1552,41 +1548,10 @@ advertised here), and it needs either the app's existing root helper or a change
 to ASense's rule — the latter being a policy call for the owner, not something to
 do quietly on the way past.
 
-## 27. Competing Acer lighting tools removed from the test machine (2026-12-05 16:4x-16:5x, the notebook, `sudo`, method: `systemctl disable --now` + `dkms remove` + files)
+## 27. (removed)
 
-Owner's instruction: "just uninstall competing software completely for now", after the
-EC node turned out to be locked by ASense's udev policy rather than by a missing
-rule. What was on the box, found by inventory rather than assumption:
-
-| tool | how it was installed | state before | action |
-|---|---|---|---|
-| ASense (`asense.service`/`.socket`, `/usr/libexec/asense`, **DKMS module `asense-rgb/0.4.0`**, `71-asense-hid.rules`) | local build (its `INSTALL-PROVENANCE.txt`: version 0.4.0, commit `3860157`, `origin=local-build`) | socket enabled, daemon active, module loaded | units disabled, `rmmod asense_rgb`, `dkms remove -m asense-rgb -v 0.4.0 --all`, `/usr/libexec/asense` + rule + `/usr/src/asense-rgb-0.4.0` removed |
-| `linuwu_sense` (oneshot "unload at shutdown" unit + **DKMS `linuwu_sense/1.0`**) | dkms | enabled, module not loaded | unit removed, `dkms remove -m linuwu_sense -v 1.0 --all`, `/usr/src` tree removed |
-| DAMX (`damx-daemon.service`, `/opt/damx` 117 MB) | manual | **enabled and running** (two `DAMX-Daemon` pids) | disabled, unit and `/opt/damx` removed |
-| `acer-rgb` (this lane's own boot-time RGB stopgap: service + `/usr/local/bin/acer-rgb*` + `/etc/acer-rgb` + `90-acer-rgb.rules`) | manual | enabled, one-shot (already exited) | service and udev rule removed, binaries and config moved into the archive — its boot writes race predator-sense |
-| `openrgb` (pacman `openrgb 1.1-1`, `openrgb.service`) | package | service **disabled**, not running | **left alone** (a pacman package for general RGB hardware, not a live competitor on this chassis) |
-| `acer-turbo-pin.service` | manual | enabled, active | **kept** — it re-publishes the EC Turbo power budget (the NVIDIA TGP grant), not a lighting writer |
-
-Everything was archived first: `~/claude-scratch/20261205-drop-competing/20261205-144426/`
-holds `competing-files.tar.gz` (63,310,401 B: the binaries, unit files, `/etc/acer-rgb`,
-the renamed ASense rule), copies of the four `asense_rgb.ko.zst` module files, `units.txt`
-and `lsmod-before.txt`. Reinstall is: untar, `dkms install` the module trees back, restore
-the unit files and `systemctl enable` them.
-
-**Verified after (all as the desktop user, no sudo):** `lsmod | grep -c asense|linuwu` = 0,
-competing units = 0, dirs = 0; all four HID nodes are `crw-rw---- root:input`
-(`hidraw3` keyboard, `hidraw5` front strip, `hidraw9` rear bar + cover logo, `hidraw14` EC);
-`--diagnose-lighting --probe` as the plain user now reaches the EC and prints
-`0xFF59`/`0xFF5A`, `collection 0xFF5A:0001 <- EC lighting controller (PredatorSense 5.x)`
-and its Feature-report inventory; the lane's two real-device strip cells still pass.
-
-**One trap this leaves, and it matters for testing:** the desktop entry
-`com.predator.sense.desktop` runs `/opt/predator-sense/predator-sense`, which is an
-**installed build from 2026-11-28** — before every fix in this branch. Its
-`predator-sense-boot-apply.service` is disabled so it does nothing at boot, but clicking
-the menu icon would test the old binary and appear to disprove the new one. Either run
-the lane build directly (`~/claude-scratch/20261204-psense-pr/upstream/predator-sense-gui/target/release/predator-sense`)
-or install the lane build over `/opt/predator-sense`.
+Housekeeping on the test machine, not about this chassis. The number is kept so
+the later references still hold.
 
 ## 28. Turbo and PWM, run on the machine (2026-12-05 15:3x-16:0x)
 
@@ -1602,8 +1567,7 @@ Loading the **mainline** `acer-wmi` proved the point: it created the platform de
 but gave *no* `turbo_state`, *no* `platform_profile`, and *no* fan or PWM files — so
 the earlier note in this file that "mainline acer-wmi already exposes `fan1_input`/
 `fan2_input` and all five profiles" described a box that was running a community fork
-of that driver, not mainline. (That fork, `linuwu_sense`, was among the tools the owner
-then had removed; `asense_rgb`, which *was* loaded, is the same family.)
+of that driver, not mainline. (`asense_rgb`, which *was* loaded, is the same family as that fork.)
 
 **What installing this branch's module did.** `dkms add . && dkms build/install -m facer -v 0.2`
 against kernel `7.3.4-3-MANJARO` built and signed `facer`, `acer-wmi-battery` and
@@ -1661,10 +1625,7 @@ PH18-73, with the numbers above.
 Pre-reboot state was recorded first (`uptime -s 2026-12-04 13:22:35`, `facer` loaded,
 `acer_wmi` 0, `dkms status`: `facer/0.2, 7.3.4-3-MANJARO: installed`, no
 `/etc/modules-load.d/facer.conf`, `blacklist acer_wmi` in
-`/etc/modprobe.d/blacklist-acer_wmi.conf`). Reboot issued as
-`ssh <box> 'sudo systemctl reboot'` with the ssh control master closed first — a
-`nohup … reboot &` over ssh is a silent no-op and the post-check would then read the
-*previous* boot's journal.
+`/etc/modprobe.d/blacklist-acer_wmi.conf`).
 
 After the reboot (`uptime -s 2026-12-05 17:35:31`):
 
@@ -1691,12 +1652,12 @@ After the reboot (`uptime -s 2026-12-05 17:35:31`):
   `performance`), so any consumer, this app included, has to tolerate a failed early
   read rather than treat it as absence of support.
 
-## 30. The keyboard's zones, re-measured with a camera that is actually on the deck (2026-12-05 17:5x-18:2x, mid's webcam, manual exposure)
+## 30. The keyboard's zones, re-measured with a camera that is actually on the deck (2026-12-05 17:5x-18:2x, external webcam, manual exposure)
 
 **Instrument, before any of it means anything.** One capture in the WASD hunt
 (`evidence/tool-wasd-blue.jpg`) was taken through the **notebook's own** `/dev/video0`,
 which is the lid camera facing the user: it images the room, not the machine. That photo
-and anything read out of it are void. The lane's other webcam numbers were taken on mid's
+and anything read out of it are void. The lane's other webcam numbers were taken on the external
 camera all along — what changed is that the owner has now pointed it at the deck, where it
 gives a clean positive control: the panel write lights **33,199 px** with a red signature,
 and a later blue write **19,925 px** at band mean RGB `(0,0,21)`. Exposure is now manual
@@ -1855,7 +1816,7 @@ Two defects stay open:
    diagnosis is a byte diff between those frames and the app's own bar traffic, captured
    through the same `hidlog.c` logger with the page driven by verified clicks.
 
-**Instrument state for this pass:** the mid camera had been moved off the deck again (the
+**Instrument state for this pass:** the external camera had been moved off the deck again (the
 frame showed a shelf and the chassis edge-on), so these judgements rest on the owner's eyes
 and on the app's wire bytes, not on pixels - which is the right instrument for four keycaps
 and a rear edge behind a hinge, and the wrong one for nothing else here.
@@ -1931,7 +1892,7 @@ take them - the first is a design fork and is the owner's call:
 
 ## 34. The rear strip's address is the logo chip's LAMP zone; `0x5D` is an effect selector that rainbows (2026-12-05 21:3x-22:0x, camera on the rear edge)
 
-A working instrument at last: mid's RGB camera aimed at the acer's rear in a dark room,
+A working instrument at last: an external RGB camera aimed at the notebook's rear in a dark room,
 manual exposure 2000-3000, with the strip's region derived from a **lit-minus-dark**
 difference rather than guessed (1,195-5,417 px depending on framing; the logo sits
 mid-frame, the strip is the band in the lower half). One frame says everything the earlier
