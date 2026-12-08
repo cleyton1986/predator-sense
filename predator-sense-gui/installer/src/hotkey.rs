@@ -1737,9 +1737,137 @@ fn notify_keyboard_brightness(logger: &mut Logger, key: BacklightKey) {
     }
 }
 
+/// What a child needs to reach the graphical session.
+const SESSION_VARIABLES: [&str; 5] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+];
+
+/// The service can start before the desktop has exported its environment (seen
+/// on KDE Wayland), and a running process never receives it later. The user
+/// manager does, so it is asked at the moment of the launch.
 fn ensure_display(command: &mut Command) {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    let has_display =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    apply_display_environment(command, has_display, user_manager_environment);
+}
+
+fn user_manager_environment() -> Option<String> {
+    let output = Command::new(command::SYSTEMCTL)
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn apply_display_environment(
+    command: &mut Command,
+    has_display: bool,
+    environment: impl FnOnce() -> Option<String>,
+) {
+    if has_display {
+        return;
+    }
+    let mut found_display = false;
+    for line in environment().unwrap_or_default().lines() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = unquote_environment_value(value);
+        if !SESSION_VARIABLES.contains(&name) || value.is_empty() {
+            continue;
+        }
+        found_display |= name == "DISPLAY" || name == "WAYLAND_DISPLAY";
+        command.env(name, value);
+    }
+    if !found_display {
         command.env("DISPLAY", app::DEFAULT_DISPLAY);
+    }
+}
+
+/// `show-environment` prints a value with special characters as `$'...'`.
+fn unquote_environment_value(value: &str) -> String {
+    let Some(quoted) = value
+        .strip_prefix("$'")
+        .and_then(|rest| rest.strip_suffix('\''))
+    else {
+        return value.to_string();
+    };
+    let mut plain = String::with_capacity(quoted.len());
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            plain.extend(characters.next());
+        } else {
+            plain.push(character);
+        }
+    }
+    plain
+}
+
+#[cfg(test)]
+mod display_environment_tests {
+    use super::*;
+
+    fn forwarded(has_display: bool, environment: Option<&str>) -> Vec<(String, String)> {
+        let mut command = Command::new("true");
+        apply_display_environment(&mut command, has_display, || {
+            environment.map(str::to_string)
+        });
+        command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn a_daemon_with_a_display_changes_nothing() {
+        let mut command = Command::new("true");
+        apply_display_environment(&mut command, true, || panic!("must not ask systemd"));
+        assert_eq!(command.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn the_session_variables_of_the_user_manager_are_forwarded() {
+        let environment = "HOME=/home/u\nWAYLAND_DISPLAY=wayland-0\nXAUTHORITY=$'/run/a b'\n\
+                           XDG_CURRENT_DESKTOP=KDE\nXDG_SESSION_TYPE=wayland\n";
+        assert_eq!(
+            forwarded(false, Some(environment)),
+            vec![
+                pair("WAYLAND_DISPLAY", "wayland-0"),
+                pair("XAUTHORITY", "/run/a b"),
+                pair("XDG_CURRENT_DESKTOP", "KDE"),
+                pair("XDG_SESSION_TYPE", "wayland"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_default_display_is_only_the_last_resort() {
+        let fallback = vec![pair("DISPLAY", app::DEFAULT_DISPLAY)];
+        assert_eq!(forwarded(false, None), fallback);
+        assert_eq!(forwarded(false, Some("DISPLAY=\nHOME=/home/u\n")), fallback);
+        assert_eq!(
+            forwarded(false, Some("DISPLAY=:1\n")),
+            vec![pair("DISPLAY", ":1")]
+        );
     }
 }
 
