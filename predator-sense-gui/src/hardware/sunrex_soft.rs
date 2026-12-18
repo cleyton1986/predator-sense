@@ -157,11 +157,14 @@ struct Running {
 /// Owns the animation thread. At most one runs; starting one ends the other first.
 pub struct Runner {
     running: Mutex<Option<Running>>,
+    /// Held across `start`, so two starts cannot both pass the stop and leave one thread
+    /// that nothing can end.
+    starting: Mutex<()>,
 }
 
 impl Runner {
     pub const fn new() -> Self {
-        Self { running: Mutex::new(None) }
+        Self { running: Mutex::new(None), starting: Mutex::new(()) }
     }
 
     pub fn is_running(&self) -> bool {
@@ -192,6 +195,7 @@ impl Runner {
         write: impl FnMut(&DirectFrame) -> Result<(), String> + Send + 'static,
         log: impl FnMut(&str) + Send + 'static,
     ) {
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         self.stop(false);
         let stop = Arc::new(AtomicBool::new(false));
         let settle = Arc::new(AtomicBool::new(false));
