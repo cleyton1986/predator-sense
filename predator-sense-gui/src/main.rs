@@ -269,6 +269,9 @@ fn main() {
             });
             rx
         });
+        // The PT14-51's keyboard: a software animation or an idle blank would stay as the last
+        // frame, so it gets its saved colour (no-op on every other machine).
+        hardware::magic_rgb::at_exit(config::load_app_config().magic_rgb_keyboard.as_ref());
         // The app keeps the controller's own keyboard timer off while it
         // runs, and the controller keeps that until the next boot. Switched
         // back on here, or a quit or logout would leave the keyboard lit for

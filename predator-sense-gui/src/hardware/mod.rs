@@ -33,6 +33,7 @@ pub mod lighting_model;
 pub mod lighting_renderer;
 pub mod macro_player;
 pub mod magic_rgb;
+pub mod sunrex_soft;
 pub mod nvidia;
 pub mod nvml;
 pub mod notify;

@@ -374,6 +374,17 @@ impl Context {
     }
 }
 
+/// The one-colour keyboard's effects. On the PT14-51's `05AF:766D` (`software_animation`) only
+/// the ones the app draws itself: its native effects darken the keys one seventh at a time
+/// (issue #76).
+pub fn one_colour_effects(software_animation: bool) -> Vec<KeyboardEffect> {
+    if software_animation {
+        vec![KeyboardEffect::Static, KeyboardEffect::Breathing, KeyboardEffect::Wave]
+    } else {
+        ONE_COLOUR_EFFECTS.to_vec()
+    }
+}
+
 /// The tiles `light` offers.
 pub fn tiles(light: PreviewLight, cx: &Context) -> Vec<Tile> {
     match light {
@@ -385,7 +396,7 @@ pub fn tiles(light: PreviewLight, cx: &Context) -> Vec<Tile> {
                 .collect()
         }
         PreviewLight::Keyboard if cx.hw().keyboard == Some(KeyboardKind::OneColour) => {
-            ONE_COLOUR_EFFECTS
+            one_colour_effects(crate::hardware::magic_rgb::software_animation_keyboard())
                 .into_iter()
                 .chain([KeyboardEffect::Off])
                 .map(Tile::OneColour)
@@ -1289,6 +1300,16 @@ mod tests {
     use super::*;
     use crate::hardware::effects::themes::{find, BarKind, LogoKind};
     use crate::hardware::lighting_model::ThemeChoice;
+
+    #[test]
+    fn the_766d_keyboard_offers_only_the_effects_the_app_draws() {
+        assert_eq!(
+            one_colour_effects(true),
+            vec![KeyboardEffect::Static, KeyboardEffect::Breathing, KeyboardEffect::Wave]
+        );
+        // every other one-colour keyboard keeps its whole list, in its order
+        assert_eq!(one_colour_effects(false), ONE_COLOUR_EFFECTS.to_vec());
+    }
 
     fn cx() -> Context {
         Context {

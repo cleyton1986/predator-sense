@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::i18n::{t, tf};
+use super::sunrex_soft;
 use predator_sense_protocol::{darfon, sunrex};
 
 /// Every USB HWID this backend has ever shipped for the keyboard, across
@@ -758,9 +759,9 @@ fn direct_frame_for(
     }
 }
 
-/// Sends a per-key frame on the keyboard's vendor node, in the driver's order
-/// and with its pauses (`sunrex::send`).
-fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> Result<(), String> {
+/// Writes a per-key frame without logging a line for it, for the software animation, which
+/// sends several a second. Failures still log, through the report writer.
+fn write_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> Result<(), String> {
     let mut writer = file.try_clone().map_err(|e| e.to_string())?;
     sunrex::send(
         frame,
@@ -768,7 +769,12 @@ fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> R
         |report| crate::hardware::hid_rgb::set_feature(file, report),
         std::thread::sleep,
     )
-    .map_err(|error| {
+}
+
+/// Sends a per-key frame on the keyboard's vendor node, in the driver's order
+/// and with its pauses (`sunrex::send`).
+fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> Result<(), String> {
+    write_direct_frame(file, path, frame).map_err(|error| {
         crate::hardware::applog::error(&format!(
             "Per-key HID lighting frame failed on {}: {}",
             path.display(),
@@ -781,6 +787,133 @@ fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> R
         path.display()
     ));
     Ok(())
+}
+
+/// The chassis whose `05AF:766D` keyboard is animated by the app (issue #76).
+const SOFT_ANIMATION_MODELS: &[&str] = &["PT14-51"];
+
+/// Whether `product` on this chassis is the one keyboard that gets software animations: the
+/// `05AF:766D` (`sunrex::is_software_animation_keyboard`) of a PT14-51. Both must hold; the
+/// chassis answer comes in so a test can cover every pair.
+fn software_animation_for(product: u16, chassis_matches: bool) -> bool {
+    chassis_matches && sunrex::is_software_animation_keyboard(KEYBOARD_VENDOR, product)
+}
+
+fn software_animation_chassis() -> bool {
+    static CHASSIS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHASSIS.get_or_init(|| crate::hardware::sysinfo::product_matches(SOFT_ANIMATION_MODELS))
+}
+
+/// True on a PT14-51 whose keyboard is the `05AF:766D`: its animations are drawn by the app,
+/// its native effects are never sent, and its backlight is blanked by the app when idle.
+pub fn software_animation_keyboard() -> bool {
+    software_animation_chassis()
+        && find_hidraw_with_product(DeviceKind::Keyboard)
+            .is_some_and(|(_, product)| software_animation_for(product, true))
+}
+
+/// The one animation running on that keyboard.
+static SOFT_ANIMATION: sunrex_soft::Runner = sunrex_soft::Runner::new();
+
+/// The animation a native effect stands for on the keyboard that draws its own: only Breathing
+/// and Wave are drawn. Everything else shows the solid colour.
+fn soft_look(effect: KeyboardEffect) -> Option<sunrex_soft::Look> {
+    match effect {
+        KeyboardEffect::Breathing => Some(sunrex_soft::Look::Breathing),
+        KeyboardEffect::Wave => Some(sunrex_soft::Look::Wave),
+        _ => None,
+    }
+}
+
+/// What a request becomes on the keyboard that draws its own effects: the animation for
+/// Breathing and Wave, Off as it is, and a solid colour for every other effect (never the
+/// native sequence, which darkens the keys one seventh at a time). `None` is the frame to send.
+fn soft_plan(
+    effect: KeyboardEffect,
+    brightness_pct: u8,
+    speed: u8,
+    reverse: bool,
+    color: (u8, u8, u8),
+) -> Result<sunrex_soft::Params, sunrex::DirectFrame> {
+    match (soft_look(effect), effect) {
+        (Some(look), _) => Ok(sunrex_soft::Params { look, color, brightness_pct, speed, reverse }),
+        (None, KeyboardEffect::Off) => Err(sunrex::direct_frame((0, 0, 0), 0)),
+        (None, _) => Err(sunrex::direct_frame(color, brightness_pct)),
+    }
+}
+
+/// Ends the software animation, if one runs. Called before anything else is written to that
+/// keyboard, so that no animation frame lands after it.
+pub fn stop_software_animation() {
+    SOFT_ANIMATION.stop(false);
+}
+
+/// The keyboard's backlight while the idle timer has it dark.
+static IDLE_BLANKING: super::blanking::Blanking = super::blanking::Blanking::new();
+
+/// True while the idle watcher holds this keyboard dark.
+pub fn idle_is_blanked() -> bool {
+    IDLE_BLANKING.is_blanked()
+}
+
+/// Turns the keyboard dark for the idle timer, given what it shows (`saved`, the config's
+/// record). With no record there is nothing to bring back, so nothing is darkened. The
+/// animation, if any, ends first.
+pub fn idle_blank(saved: Option<&crate::config::MagicRgbKeyboardState>) -> Result<(), String> {
+    IDLE_BLANKING.set(true, || {
+        if saved.is_none() {
+            return Ok(());
+        }
+        set_keyboard_effect(KeyboardEffect::Off, 0, 0, false, 0, 0, 0)
+    })
+}
+
+/// Lights the keyboard again after [`idle_blank`], with what it showed, animation included.
+pub fn idle_unblank(saved: Option<&crate::config::MagicRgbKeyboardState>) -> Result<(), String> {
+    IDLE_BLANKING.set(false, || match saved {
+        None => Ok(()),
+        Some(state) => {
+            let sent = crate::hardware::lighting_model::magic_keyboard_command(state);
+            set_keyboard_effect(
+                sent.effect,
+                sent.brightness,
+                sent.speed,
+                sent.reverse,
+                sent.red,
+                sent.green,
+                sent.blue,
+            )
+        }
+    })
+}
+
+/// At exit on that keyboard: an animation, or a dark idle blank, would stay as the last frame
+/// until the app runs again, so the keyboard gets its saved colour as a solid (an animation's
+/// colour, or what the idle timer darkened). A still colour already showing is left alone.
+pub fn at_exit(saved: Option<&crate::config::MagicRgbKeyboardState>) {
+    if !software_animation_keyboard() {
+        return;
+    }
+    let animated = SOFT_ANIMATION.is_running();
+    let dark = IDLE_BLANKING.is_blanked();
+    SOFT_ANIMATION.stop(false);
+    if !(animated || dark) {
+        return;
+    }
+    let Some(state) = saved else {
+        return;
+    };
+    let sent = crate::hardware::lighting_model::magic_keyboard_command(state);
+    let effect = if soft_look(sent.effect).is_some() {
+        KeyboardEffect::Static
+    } else {
+        sent.effect
+    };
+    if let Err(e) =
+        set_keyboard_effect(effect, sent.brightness, 0, false, sent.red, sent.green, sent.blue)
+    {
+        crate::hardware::applog::error(&format!("exit: the keyboard's colour was not put back: {e}"));
+    }
 }
 
 /// Apply a keyboard lighting effect. One call fully replaces whatever effect
@@ -799,6 +932,29 @@ pub fn set_keyboard_effect(
         .ok_or_else(|| t("magic_rgb_err_device_not_found").to_string())?;
     let file = open_node(DeviceKind::Keyboard, &path)?;
     let per_key_family = find_hidraw_direct_keyboard().is_some();
+    if software_animation_for(product, software_animation_chassis()) {
+        // The PT14-51's 766D: the native effects darken the keys one seventh at a time, so
+        // they are never sent. Whatever ran before ends first, then Breathing and Wave are
+        // drawn here and everything else is a frame (issue #76).
+        SOFT_ANIMATION.stop(false);
+        return match soft_plan(effect, brightness_pct, speed, reverse, (red, green, blue)) {
+            Err(frame) => send_direct_frame(&file, &path, &frame),
+            Ok(params) => {
+                let (writer_path, frame_path) = (path.clone(), path);
+                SOFT_ANIMATION.start(
+                    params,
+                    move |frame| write_direct_frame(&file, &writer_path, frame),
+                    |line| crate::hardware::applog::error(line),
+                );
+                crate::hardware::applog::info(&format!(
+                    "Software {:?} animation started via {}",
+                    params.look,
+                    frame_path.display()
+                ));
+                Ok(())
+            }
+        };
+    }
     if per_key_family {
         if let Some(frame) = direct_frame_for(effect, brightness_pct, (red, green, blue)) {
             return send_direct_frame(&file, &path, &frame);
@@ -973,6 +1129,73 @@ pub fn set_logo(effect: Option<LogoEffect>, brightness_pct: u8, speed: u8, color
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_animation_needs_the_766d_and_a_pt14_51_chassis() {
+        // the one pair
+        assert!(software_animation_for(0x766D, true));
+        // right keyboard, wrong chassis (a 766D in another model keeps the native path)
+        assert!(!software_animation_for(0x766D, false));
+        // right chassis, any other keyboard of the family or of another generation
+        for product in [
+            0x766A, 0x766B, 0x766C, 0x766E, 0x666A, 0x666D, 0x866D, 0x767D, 0x867D, 0x668A, 0x7669,
+        ] {
+            assert!(!software_animation_for(product, true), "{product:#x}");
+            assert!(!software_animation_for(product, false), "{product:#x}");
+        }
+        // the chassis list is exactly the PT14-51 (no PT14-52T, no look-alike)
+        assert_eq!(SOFT_ANIMATION_MODELS, &["PT14-51"]);
+        assert!(predator_sense_protocol::dmi::matches_model("PT14-51", SOFT_ANIMATION_MODELS));
+        assert!(!predator_sense_protocol::dmi::matches_model("PT14-52T", SOFT_ANIMATION_MODELS));
+        assert!(!predator_sense_protocol::dmi::matches_model("PT14-510", SOFT_ANIMATION_MODELS));
+    }
+
+    #[test]
+    fn on_the_766d_only_breathing_and_wave_animate_and_nothing_native_is_sent() {
+        let red = (200, 10, 20);
+        for effect in [KeyboardEffect::Breathing, KeyboardEffect::Wave] {
+            let params = soft_plan(effect, 70, 4, true, red).expect("animates");
+            assert_eq!(
+                (params.color, params.brightness_pct, params.speed, params.reverse),
+                (red, 70, 4, true)
+            );
+        }
+        // Off is the dark frame, every other effect the solid colour: a frame, never `08 02`
+        assert_eq!(
+            soft_plan(KeyboardEffect::Off, 70, 4, false, red).unwrap_err(),
+            sunrex::direct_frame((0, 0, 0), 0)
+        );
+        for effect in [
+            KeyboardEffect::Static,
+            KeyboardEffect::Snake,
+            KeyboardEffect::Neon,
+            KeyboardEffect::Spot,
+            KeyboardEffect::Star,
+            KeyboardEffect::Rainbow,
+            KeyboardEffect::Slash,
+            KeyboardEffect::Zoom,
+            KeyboardEffect::Slash1,
+            KeyboardEffect::Slash2,
+            KeyboardEffect::Slash3,
+            KeyboardEffect::Slash4,
+            KeyboardEffect::RowWave,
+            KeyboardEffect::Swiping,
+        ] {
+            assert_eq!(
+                soft_plan(effect, 70, 4, false, red).unwrap_err(),
+                sunrex::direct_frame(red, 70),
+                "{effect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_per_key_keyboards_still_get_the_native_sequence_for_animated_effects() {
+        // `direct_frame_for` is what they use: a frame only for Static and Off
+        for effect in [KeyboardEffect::Breathing, KeyboardEffect::Wave, KeyboardEffect::Neon] {
+            assert!(direct_frame_for(effect, 50, (1, 2, 3)).is_none());
+        }
+    }
 
     #[test]
     fn parses_hid_id_from_a_real_uevent_block() {
