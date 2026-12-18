@@ -110,6 +110,12 @@ impl KernelModuleLoad {
         }
     }
 
+    /// `intel_tcc_cooling` only binds on Intel CPUs. Probing it elsewhere just
+    /// prints "could not insert ... No such device" (issue #114).
+    fn skip_on_this_cpu(self, intel: bool) -> bool {
+        !intel && self.name == predator_sense_protocol::temp_limit::KERNEL_MODULE
+    }
+
     const fn optional(name: &'static str) -> Self {
         Self {
             name,
@@ -1667,6 +1673,25 @@ fn modules_load_config() -> String {
     config
 }
 
+/// Whether `/proc/cpuinfo` names an Intel CPU. Unknown reads as Intel, so a
+/// machine whose vendor cannot be read keeps the old behaviour.
+fn cpu_is_intel() -> bool {
+    fs::read_to_string("/proc/cpuinfo")
+        .map(|info| cpuinfo_is_intel(&info))
+        .unwrap_or(true)
+}
+
+fn cpuinfo_is_intel(info: &str) -> bool {
+    match info
+        .lines()
+        .find_map(|line| line.strip_prefix("vendor_id"))
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((_, vendor)) => vendor.trim() == "GenuineIntel",
+        None => true,
+    }
+}
+
 fn apply_module_load_policy(module: KernelModuleLoad, result: AppResult) -> AppResult {
     match module.policy {
         ModuleLoadPolicy::Required => result,
@@ -1807,6 +1832,9 @@ impl Installer {
             let _ = run_quiet(command::RMMOD, [module]);
         }
         for module in KERNEL_MODULE_LOAD_PLAN {
+            if module.skip_on_this_cpu(cpu_is_intel()) {
+                continue;
+            }
             apply_module_load_policy(module, run(command::MODPROBE, [module.name]))?;
         }
         self.restart_hotkey_service();
@@ -2355,6 +2383,23 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn the_tcc_module_is_skipped_off_intel() {
+        let tcc = KernelModuleLoad::on_demand(predator_sense_protocol::temp_limit::KERNEL_MODULE);
+        assert!(tcc.skip_on_this_cpu(false));
+        assert!(!tcc.skip_on_this_cpu(true));
+        let wmi = KernelModuleLoad::required("wmi");
+        assert!(!wmi.skip_on_this_cpu(false));
+    }
+
+    #[test]
+    fn cpuinfo_vendor_is_read_from_the_first_vendor_id_line() {
+        assert!(cpuinfo_is_intel("processor\t: 0\nvendor_id\t: GenuineIntel\n"));
+        assert!(!cpuinfo_is_intel("processor\t: 0\nvendor_id\t: AuthenticAMD\n"));
+        // No vendor line (some non-x86 layouts): keep the old behaviour.
+        assert!(cpuinfo_is_intel("processor\t: 0\n"));
     }
 
     #[test]
