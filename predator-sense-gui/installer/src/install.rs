@@ -13,6 +13,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -108,6 +109,12 @@ impl KernelModuleLoad {
             policy: ModuleLoadPolicy::Optional,
             persist_at_boot: false,
         }
+    }
+
+    /// `intel_tcc_cooling` only binds on Intel CPUs. Probing it elsewhere just
+    /// prints "could not insert ... No such device" (issue #114).
+    fn skip_on_this_cpu(self, intel: bool) -> bool {
+        !intel && self.name == predator_sense_protocol::temp_limit::KERNEL_MODULE
     }
 
     const fn optional(name: &'static str) -> Self {
@@ -536,7 +543,41 @@ impl Installer {
         i18n::text(self.language, message)
     }
 
+    /// Waits for the apt/dpkg locks to come free, up to the same bound apt's own
+    /// wait uses, and fails with a clear message when they do not. Run before
+    /// anything is removed: a reinstall that uninstalls first and then finds
+    /// `apt-get update` locked out would leave the app gone. Other package
+    /// managers are not checked here.
+    fn ensure_package_manager_free(&self) -> AppResult {
+        if !matches!(PackageManager::detect(), Ok(PackageManager::Apt)) {
+            return Ok(());
+        }
+        let mut announced = false;
+        let held = wait_until_stopped(
+            Duration::from_secs(defaults::APT_LOCK_TIMEOUT_SECS),
+            APT_LOCK_POLL,
+            || {
+                let held = held_apt_locks();
+                if !held.is_empty() && !announced {
+                    announced = true;
+                    println!(
+                        "  {YELLOW}aviso: apt/dpkg está em uso por outro processo, aguardando até {}s...{RESET}",
+                        defaults::APT_LOCK_TIMEOUT_SECS
+                    );
+                }
+                held
+            },
+            thread::sleep,
+        );
+        if held.is_empty() {
+            Ok(())
+        } else {
+            Err(package_manager_busy_message(&held))
+        }
+    }
+
     fn full_install(&mut self, interactive: bool) -> AppResult {
+        self.ensure_package_manager_free()?;
         self.draw_header();
         println!("  {BOLD}{}{RESET}\n", self.text(Message::InstallTitle));
         for (index, stage) in INSTALL_STAGES.iter().copied().enumerate() {
@@ -625,6 +666,8 @@ impl Installer {
                 }
                 MenuChoice::Reinstall => {
                     if self.confirm(Message::ConfirmReinstall)? {
+                        // Before the removal, so a busy apt cannot leave the app gone.
+                        self.ensure_package_manager_free()?;
                         self.uninstall(false)?;
                         self.full_install(true)?;
                     }
@@ -779,6 +822,52 @@ fn wait_until_stopped<T>(
     }
 }
 
+/// Locks that `apt-get update`/`install` take. dpkg and apt hold them with
+/// POSIX record locks, so a probe has to ask fcntl, not flock.
+const APT_LOCK_FILES: [&str; 3] = [
+    "/var/lib/dpkg/lock-frontend",
+    "/var/lib/apt/lists/lock",
+    "/var/cache/apt/archives/lock",
+];
+const APT_LOCK_POLL: Duration = Duration::from_secs(3);
+
+/// Whether another process holds a write lock on `path`. A file that cannot be
+/// opened (missing, no permission) counts as free: the real command will then
+/// report whatever is wrong with it.
+fn lock_file_is_held(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    // SAFETY: flock is plain data, zeroed is a valid value for every field.
+    let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+    probe.l_type = libc::F_RDLCK as _;
+    probe.l_whence = libc::SEEK_SET as _;
+    // SAFETY: the descriptor belongs to `file` and `probe` outlives the call.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) };
+    result == 0 && i32::from(probe.l_type) != libc::F_UNLCK
+}
+
+fn held_apt_locks() -> Vec<PathBuf> {
+    APT_LOCK_FILES
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| lock_file_is_held(path))
+        .collect()
+}
+
+fn package_manager_busy_message(held: &[PathBuf]) -> String {
+    let names = held
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "o gerenciador de pacotes (apt/dpkg) está ocupado: {names}. \
+         Aguarde a atualização automática terminar (ou feche o outro gerenciador de pacotes) \
+         e rode a instalação de novo. Nada foi removido."
+    )
+}
+
 fn gui_binary_path(gui: &Path) -> PathBuf {
     gui.join(GUI_RELEASE_DIR_RELATIVE).join(binary::APPLICATION)
 }
@@ -842,7 +931,14 @@ impl Installer {
                 ],
             ),
             PackageManager::Apt => {
-                run_apt(["update", "-qq"])?;
+                // A failed index refresh (mirror down, lock taken meanwhile)
+                // is not worth aborting: the packages below install from the
+                // cached index, and that command still fails if they cannot.
+                if let Err(error) = run_apt(["update", "-qq"]) {
+                    eprintln!(
+                        "    {YELLOW}aviso: apt-get update falhou, seguindo com o índice atual: {error}{RESET}"
+                    );
+                }
                 run_apt([
                     "install",
                     "-y",
@@ -1667,6 +1763,25 @@ fn modules_load_config() -> String {
     config
 }
 
+/// Whether `/proc/cpuinfo` names an Intel CPU. Unknown reads as Intel, so a
+/// machine whose vendor cannot be read keeps the old behaviour.
+fn cpu_is_intel() -> bool {
+    fs::read_to_string("/proc/cpuinfo")
+        .map(|info| cpuinfo_is_intel(&info))
+        .unwrap_or(true)
+}
+
+fn cpuinfo_is_intel(info: &str) -> bool {
+    match info
+        .lines()
+        .find_map(|line| line.strip_prefix("vendor_id"))
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((_, vendor)) => vendor.trim() == "GenuineIntel",
+        None => true,
+    }
+}
+
 fn apply_module_load_policy(module: KernelModuleLoad, result: AppResult) -> AppResult {
     match module.policy {
         ModuleLoadPolicy::Required => result,
@@ -1807,9 +1922,30 @@ impl Installer {
             let _ = run_quiet(command::RMMOD, [module]);
         }
         for module in KERNEL_MODULE_LOAD_PLAN {
+            if module.skip_on_this_cpu(cpu_is_intel()) {
+                continue;
+            }
             apply_module_load_policy(module, run(command::MODPROBE, [module.name]))?;
         }
+        self.restart_hotkey_service();
         Ok(())
+    }
+
+    /// The hotkey stage runs before the module one, so on a first install, or
+    /// after the module was rebuilt, the daemon started while facer was gone
+    /// and never found the Acer WMI input node. Restarting it once the module
+    /// is back makes it look again. `try-restart` leaves a stopped service
+    /// alone, and a failure here is only a warning.
+    fn restart_hotkey_service(&self) {
+        if let Err(error) = self.run_as_user(
+            command::SYSTEMCTL,
+            ["--user", "try-restart", path::HOTKEY_UNIT],
+            None,
+        ) {
+            eprintln!(
+                "    {YELLOW}aviso: não foi possível reiniciar o serviço de hotkey: {error}{RESET}"
+            );
+        }
     }
 
     fn ensure_build_tool(&self, executable: &str) -> AppResult {
@@ -2337,6 +2473,48 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn the_tcc_module_is_skipped_off_intel() {
+        let tcc = KernelModuleLoad::on_demand(predator_sense_protocol::temp_limit::KERNEL_MODULE);
+        assert!(tcc.skip_on_this_cpu(false));
+        assert!(!tcc.skip_on_this_cpu(true));
+        let wmi = KernelModuleLoad::required("wmi");
+        assert!(!wmi.skip_on_this_cpu(false));
+    }
+
+    #[test]
+    fn cpuinfo_vendor_is_read_from_the_first_vendor_id_line() {
+        assert!(cpuinfo_is_intel("processor\t: 0\nvendor_id\t: GenuineIntel\n"));
+        assert!(!cpuinfo_is_intel("processor\t: 0\nvendor_id\t: AuthenticAMD\n"));
+        // No vendor line (some non-x86 layouts): keep the old behaviour.
+        assert!(cpuinfo_is_intel("processor\t: 0\n"));
+    }
+
+    #[test]
+    fn a_missing_lock_file_is_not_held() {
+        assert!(!lock_file_is_held(Path::new("/nonexistent/predator-lock")));
+    }
+
+    #[test]
+    fn the_busy_message_names_the_locks_and_says_nothing_was_removed() {
+        let message = package_manager_busy_message(&[PathBuf::from("/var/lib/dpkg/lock-frontend")]);
+        assert!(message.contains("/var/lib/dpkg/lock-frontend"));
+        assert!(message.contains("Nada foi removido"));
+    }
+
+    #[test]
+    fn the_lock_wait_gives_up_after_the_limit_and_reports_what_is_held() {
+        let mut slept = Duration::ZERO;
+        let held = wait_until_stopped(
+            Duration::from_secs(9),
+            Duration::from_secs(3),
+            || vec![PathBuf::from("/var/lib/apt/lists/lock")],
+            |step| slept += step,
+        );
+        assert_eq!(held.len(), 1);
+        assert_eq!(slept, Duration::from_secs(9));
     }
 
     #[test]

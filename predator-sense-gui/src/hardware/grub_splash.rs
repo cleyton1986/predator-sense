@@ -1,12 +1,11 @@
 //! GRUB menu splash customization - the "GRUB Splash" tab in Tools.
 //!
-//! Not a PredatorSense/Acer feature at all: the boot logo picker the real
-//! Windows app has (`PSSocket::Set_Custom_BIOS_Logo`, see the reverse
-//! engineering notes) only ever stages a file for the *Windows* Boot
-//! Manager to render during its own early startup - no EC, ACPI, or WMI
-//! involved anywhere in it. That mechanism does not exist on this machine at
-//! all once Windows is gone, so there is nothing here to port. This is the
-//! closest honest equivalent on Linux: GRUB's own, distro-standard
+//! Not the Acer boot logo. The official Windows app (AcerHardwareService
+//! 5.1) copies `AcerLogo.gif`/`AcerLogo.jpg` into `\EFI\OEM` on the EFI
+//! System Partition and deletes them from there to reset, so the firmware
+//! shows the logo at POST. This app does not do that: it never touches the
+//! ESP or the firmware logo, and promises nothing about it. What it offers is
+//! the closest thing on Linux, GRUB's own, distro-standard
 //! `GRUB_BACKGROUND` menu background, wired up with the same care this
 //! project gives anything that touches a system file - a one-time backup,
 //! narrow edits, and a verified-or-rolled-back apply.
