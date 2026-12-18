@@ -564,7 +564,11 @@ fn build_main_ui(app: &adw::Application, window: &gtk::ApplicationWindow) {
                 // backlight lit for good on a chassis that was working fine.
                 let can_blank_keyboard = crate::hardware::capabilities::get().keyboard_rgb;
                 let can_blank_bar = crate::hardware::capabilities::get().light_bar;
-                if !can_blank_keyboard && !can_blank_bar {
+                // The PT14-51's 766D keyboard is blanked by the app too, with a dark per-key
+                // frame (issue #76). It has no firmware timeout to take over, so this only
+                // lets the idle watcher start for it.
+                let can_blank_sunrex = crate::hardware::magic_rgb::software_animation_keyboard();
+                if !can_blank_keyboard && !can_blank_bar && !can_blank_sunrex {
                     return;
                 }
                 // Inheriting the old single light-bar flag, or the firmware timeout,
@@ -928,6 +932,24 @@ fn build_main_ui(app: &adw::Application, window: &gtk::ApplicationWindow) {
                     && crate::hardware::capabilities::get().light_bar
                     && idle >= bar_limit;
 
+                // The PT14-51's 766D keyboard, on the same rule as the keyboard above.
+                if crate::hardware::keyboard_rgb::keyboard_idle_mode(&cfg)
+                    == crate::hardware::keyboard_rgb::KeyboardIdleMode::App
+                    && crate::hardware::magic_rgb::software_animation_keyboard()
+                {
+                    let want_off = idle >= keyboard_limit;
+                    if want_off != crate::hardware::magic_rgb::idle_is_blanked() {
+                        let saved = cfg.magic_rgb_keyboard;
+                        let result = if want_off {
+                            crate::hardware::magic_rgb::idle_blank(saved.as_ref())
+                        } else {
+                            crate::hardware::magic_rgb::idle_unblank(saved.as_ref())
+                        };
+                        if let Err(e) = result {
+                            crate::hardware::applog::error(&format!("keyboard idle: {e}"));
+                        }
+                    }
+                }
                 if app_blanks_keyboard
                     && want_keyboard_off != crate::hardware::keyboard_rgb::is_blanked()
                 {

@@ -83,6 +83,24 @@ fn set_synced(cfg: &mut AppConfig, on: bool) {
 /// saving. Off the UI thread, since it goes through the privileged helper; a
 /// failure is logged.
 fn apply_keyboard_idle_rule() {
+    // The PT14-51's 766D keyboard has no controller timer to hand back: with idle off, a
+    // keyboard the app had darkened is lit again, and that is all there is to do.
+    if crate::hardware::magic_rgb::software_animation_keyboard() {
+        let cfg = config::load_app_config();
+        if keyboard_rgb::keyboard_idle_mode(&cfg) == keyboard_rgb::KeyboardIdleMode::Never
+            && crate::hardware::magic_rgb::idle_is_blanked()
+        {
+            let saved = cfg.magic_rgb_keyboard;
+            background::run(
+                move || {
+                    if let Err(e) = crate::hardware::magic_rgb::idle_unblank(saved.as_ref()) {
+                        crate::hardware::applog::error(&format!("idle settings: keyboard idle: {e}"));
+                    }
+                },
+                |()| {},
+            );
+        }
+    }
     if !crate::hardware::capabilities::get().keyboard_rgb {
         return;
     }

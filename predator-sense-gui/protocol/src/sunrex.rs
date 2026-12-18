@@ -148,8 +148,15 @@ pub fn terminator(mode: u8, brightness: u8) -> [u8; FEATURE_REPORT_LEN] {
 /// The 8 LED output reports for one colour on every key: report id 0, then
 /// 64 bytes of the 504-byte slot buffer each.
 pub fn led_reports(color: (u8, u8, u8)) -> Vec<[u8; OUTPUT_REPORT_LEN]> {
+    led_reports_for_slots(&[color; MAX_VALID_SLOT + 1])
+}
+
+/// The 8 LED output reports for one colour per key slot: `slots[n]` is slot
+/// `n`. Slots past `MAX_VALID_SLOT` are never written, and slots missing from
+/// a short slice stay black, so this cannot light anything past the keys.
+pub fn led_reports_for_slots(slots: &[(u8, u8, u8)]) -> Vec<[u8; OUTPUT_REPORT_LEN]> {
     let mut buffer = vec![0u8; BUFFER_SLOTS * 4];
-    for slot in 0..=MAX_VALID_SLOT {
+    for (slot, color) in slots.iter().enumerate().take(MAX_VALID_SLOT + 1) {
         buffer[slot * 4 + 1] = color.0;
         buffer[slot * 4 + 2] = color.1;
         buffer[slot * 4 + 3] = color.2;
@@ -184,6 +191,26 @@ pub fn direct_frame(color: (u8, u8, u8), brightness_pct: u8) -> DirectFrame {
     }
 }
 
+/// The frame that shows one colour per key slot at `brightness_pct` (0-100).
+/// Same bytes as [`direct_frame`] when every slot has the same colour.
+pub fn direct_frame_slots(slots: &[(u8, u8, u8)], brightness_pct: u8) -> DirectFrame {
+    DirectFrame {
+        init: init_report(),
+        priming: PRIMING,
+        leds: led_reports_for_slots(slots),
+        terminator: terminator(FRAME_MODE, brightness_byte(brightness_pct)),
+    }
+}
+
+/// The one keyboard the software animations are confirmed to be wanted on:
+/// the PT14-51's `05AF:766D`, whose native effect bytes darken one more
+/// seventh of the keys per click (issue #76). The other `766x` ids share the
+/// per-key frame but nobody has reported on their effects, so they keep the
+/// native sequence. The caller adds the DMI gate.
+pub fn is_software_animation_keyboard(vendor: u16, product: u16) -> bool {
+    vendor == VENDOR && product == 0x766D
+}
+
 /// Sends `frame` in the driver's order and with its pauses: init (output),
 /// 2 ms, priming (feature), 15 ms, each LED report (output) followed by 2 ms,
 /// 15 ms, terminator (feature). Stops at the first failed write.
@@ -210,6 +237,45 @@ mod tests {
 
 
     use super::*;
+
+    #[test]
+    fn per_slot_frame_with_one_colour_is_the_plain_frame() {
+        assert_eq!(
+            direct_frame_slots(&[(1, 2, 3); MAX_VALID_SLOT + 1], 40),
+            direct_frame((1, 2, 3), 40)
+        );
+    }
+
+    #[test]
+    fn per_slot_frame_puts_each_colour_in_its_own_slot_and_nothing_past_the_keys() {
+        let mut slots = vec![(0u8, 0u8, 0u8); 200];
+        slots[0] = (9, 8, 7);
+        slots[MAX_VALID_SLOT] = (1, 1, 1);
+        slots[MAX_VALID_SLOT + 1] = (255, 255, 255);
+        slots[199] = (255, 255, 255);
+        let reports = led_reports_for_slots(&slots);
+        assert_eq!(reports.len(), 8);
+        let flat: Vec<u8> = reports.iter().flat_map(|r| r[1..].iter().copied()).collect();
+        assert_eq!(&flat[0..4], &[0, 9, 8, 7]);
+        let last = MAX_VALID_SLOT * 4;
+        assert_eq!(&flat[last..last + 4], &[0, 1, 1, 1]);
+        assert!(flat[last + 4..].iter().all(|b| *b == 0));
+        // a short slice leaves the rest black
+        let short = led_reports_for_slots(&[(5, 5, 5)]);
+        let flat: Vec<u8> = short.iter().flat_map(|r| r[1..].iter().copied()).collect();
+        assert_eq!(&flat[0..4], &[0, 5, 5, 5]);
+        assert!(flat[4..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn software_animation_is_for_the_766d_only() {
+        assert!(is_software_animation_keyboard(VENDOR, 0x766D));
+        for product in [0x766A, 0x766B, 0x766C, 0x766E, 0x666D, 0x866D, 0x7669] {
+            assert!(!is_software_animation_keyboard(VENDOR, product), "{product:#x}");
+        }
+        assert!(!is_software_animation_keyboard(0x0D62, 0x766D));
+        assert!(!is_software_animation_keyboard(0x04F2, 0x766D));
+    }
 
     #[test]
     fn only_the_766a_to_766e_family_is_direct() {
