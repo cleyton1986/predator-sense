@@ -1809,7 +1809,25 @@ impl Installer {
         for module in KERNEL_MODULE_LOAD_PLAN {
             apply_module_load_policy(module, run(command::MODPROBE, [module.name]))?;
         }
+        self.restart_hotkey_service();
         Ok(())
+    }
+
+    /// The hotkey stage runs before the module one, so on a first install, or
+    /// after the module was rebuilt, the daemon started while facer was gone
+    /// and never found the Acer WMI input node. Restarting it once the module
+    /// is back makes it look again. `try-restart` leaves a stopped service
+    /// alone, and a failure here is only a warning.
+    fn restart_hotkey_service(&self) {
+        if let Err(error) = self.run_as_user(
+            command::SYSTEMCTL,
+            ["--user", "try-restart", path::HOTKEY_UNIT],
+            None,
+        ) {
+            eprintln!(
+                "    {YELLOW}aviso: não foi possível reiniciar o serviço de hotkey: {error}{RESET}"
+            );
+        }
     }
 
     fn ensure_build_tool(&self, executable: &str) -> AppResult {
