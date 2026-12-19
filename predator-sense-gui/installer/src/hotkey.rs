@@ -155,14 +155,17 @@ struct SavedLightBar {
     strip_select: u8,
 }
 
-/// The fields of the GUI's `MagicRgbKeyboardState` the replay needs. The
-/// effect stays a string: only `Static` and `Off` are replayed.
+/// The fields of the GUI's `MagicRgbKeyboardState` the replay needs.
 #[derive(Debug, Default, Deserialize)]
 struct SavedMagicKeyboard {
     #[serde(default)]
     effect: String,
     #[serde(default)]
     brightness: u8,
+    #[serde(default)]
+    speed: u8,
+    #[serde(default)]
+    reverse: bool,
     #[serde(default)]
     red: u8,
     #[serde(default)]
@@ -400,6 +403,7 @@ pub(crate) fn run() -> AppResult {
 
     restore_lighting_with_retries(&config_path, &mut logger);
     reapply_sunrex_keyboard(&config_path, &mut logger);
+    reapply_ph18_73_keyboard(&config_path, &mut logger);
     reapply_wmi_cover_logo(&config_path, &mut logger);
     reapply_darfon_strip(&config_path, &mut logger);
 
@@ -571,6 +575,7 @@ pub(crate) fn run() -> AppResult {
             reapply_temp_limit(&mut logger);
             restore_lighting_with_retries(&config_path, &mut logger);
             reapply_sunrex_keyboard(&config_path, &mut logger);
+            reapply_ph18_73_keyboard(&config_path, &mut logger);
             reapply_wmi_cover_logo(&config_path, &mut logger);
             reapply_darfon_strip(&config_path, &mut logger);
         }
@@ -2519,6 +2524,96 @@ fn reapply_sunrex_keyboard(config_path: &Path, logger: &mut Logger) {
     ));
 }
 
+/// The feature-report sequence that puts back what the GUI's record says the
+/// PH18-73 (`05AF:867B`) keyboard shows, or `None` without a record or with an
+/// unrecognised effect name.
+fn ph18_73_reports_to_replay(config: &Config) -> Option<Vec<[u8; sunrex::FEATURE_REPORT_LEN]>> {
+    let saved = config.magic_rgb_keyboard.as_ref()?;
+    let code = sunrex::effect_wire_code(&saved.effect)?;
+    Some(sunrex::ph18_73_effect_reports(
+        code,
+        saved.brightness,
+        saved.speed,
+        saved.reverse,
+        (saved.red, saved.green, saved.blue),
+    ))
+}
+
+/// The vendor-collection hidraw node (usage page `0xFF02`) of a `05AF:867B`
+/// keyboard. `None` on every other machine.
+fn find_sunrex_ph18_73_keyboard() -> Option<PathBuf> {
+    let mut nodes: Vec<_> = fs::read_dir("/sys/class/hidraw")
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let device = entry.path().join("device");
+            let ph18_73 = fs::read_to_string(device.join("uevent"))
+                .ok()
+                .and_then(|uevent| sunrex::parse_hid_id(&uevent))
+                .is_some_and(|(vendor, product)| sunrex::is_ph18_73_keyboard(vendor, product));
+            ph18_73
+                && fs::read(device.join("report_descriptor"))
+                    .ok()
+                    .and_then(|descriptor| sunrex::descriptor_usage_page(&descriptor))
+                    == Some(sunrex::VENDOR_USAGE_PAGE)
+        })
+        .map(|entry| PathBuf::from("/dev").join(entry.file_name()))
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+fn send_ph18_73_reports(node: &Path, reports: &[[u8; sunrex::FEATURE_REPORT_LEN]]) -> AppResult {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+        .map_err(|error| format!("não foi possível abrir {}: {error}", node.display()))?;
+    for (index, content) in reports.iter().enumerate() {
+        if index != 0 {
+            std::thread::sleep(sunrex::REPORT_GAP);
+        }
+        let mut report = content.to_vec();
+        set_feature(&file, &mut report)?;
+    }
+    Ok(())
+}
+
+/// Puts back the PH18-73 (`05AF:867B`) keyboard's lighting at login and on
+/// resume, from the GUI's record: that keyboard resets to its firmware Wave
+/// animation on power-off and suspend/resume (issue #106). Nothing happens on
+/// any other machine, or without a record.
+fn reapply_ph18_73_keyboard(config_path: &Path, logger: &mut Logger) {
+    let Some(reports) = ph18_73_reports_to_replay(&load_config(config_path)) else {
+        return;
+    };
+    let Some(node) = find_sunrex_ph18_73_keyboard() else {
+        logger.debug("Teclado Sunrex 867B não encontrado; nada a restaurar");
+        return;
+    };
+    let mut last_error = None;
+    for delay in timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_secs(delay));
+        }
+        match send_ph18_73_reports(&node, &reports) {
+            Ok(()) => {
+                logger.info(format!(
+                    "Iluminação do teclado PH18-73 restaurada via {}",
+                    node.display()
+                ));
+                return;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    logger.error(format!(
+        "Restauração da iluminação do teclado PH18-73 falhou após {} tentativas: {}",
+        timing::LIGHTING_RESTORE_RETRY_DELAYS_SECS.len(),
+        last_error.unwrap_or_else(|| "erro desconhecido".into())
+    ));
+}
+
 /// The vendor-collection hidraw node (usage page `0xFF01`) of one Darfon strip
 /// chip. Like the Sunrex keyboard, these devices expose several interfaces
 /// and only the vendor collection takes a feature report: measured on a
@@ -3408,6 +3503,29 @@ mod tests {
         assert_eq!(sunrex_frame_to_replay(&Config::default()), None);
         let null: Config = serde_json::from_str(r#"{"magic_rgb_keyboard": null}"#).unwrap();
         assert_eq!(sunrex_frame_to_replay(&null), None);
+    }
+
+    #[test]
+    fn the_ph18_73_keyboard_replays_saved_static_and_off_from_the_gui_record() {
+        let parse = |json| serde_json::from_str::<Config>(json).unwrap();
+        let static_red = parse(
+            r#"{"magic_rgb_keyboard": {"effect": "Static", "brightness": 1, "speed": 4, "reverse": false, "red": 255, "green": 0, "blue": 0}}"#,
+        );
+        let reports = ph18_73_reports_to_replay(&static_red).expect("Static replays");
+        assert_eq!(reports.len(), 6);
+        assert_eq!(reports[2][5], 1); // zone 0x01 brightness percent
+        assert_eq!(reports[3][3], 0x41); // MAG_STATIC
+        assert_eq!(&reports[4][3..7], &[0x00, 255, 0, 0]); // panel colour
+        assert_eq!(&reports[5][3..7], &[0x01, 255, 0, 0]); // WASD colour
+
+        let off = parse(
+            r#"{"magic_rgb_keyboard": {"effect": "Off", "brightness": 80, "red": 255, "green": 0, "blue": 0}}"#,
+        );
+        let off_reports = ph18_73_reports_to_replay(&off).expect("Off replays");
+        assert_eq!(off_reports[2][5], 0); // zone brightness forced to 0 on Off
+        assert_eq!(off_reports[3][3], 0x40); // MAG_OFF
+
+        assert_eq!(ph18_73_reports_to_replay(&Config::default()), None);
     }
 
     #[test]
