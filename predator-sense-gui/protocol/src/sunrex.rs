@@ -235,6 +235,84 @@ pub fn send<E>(
     set_feature(&mut frame.terminator.clone())
 }
 
+/// Product id of the PH18-73 Sunrex keyboard (`05AF:867B`), which resets to
+/// its firmware Wave animation on power-off and suspend/resume.
+pub const PH18_73_PRODUCT: u16 = 0x867B;
+
+/// Whether a keyboard with this id is the PH18-73's `05AF:867B`.
+pub fn is_ph18_73_keyboard(vendor: u16, product: u16) -> bool {
+    vendor == VENDOR && product == PH18_73_PRODUCT
+}
+
+/// Maps a saved `MagicRgbKeyboardState::effect` string to its `MAG_*` wire
+/// code.
+pub fn effect_wire_code(name: &str) -> Option<u8> {
+    match name {
+        "Off" => Some(0x40),
+        "Static" => Some(0x41),
+        "Breathing" => Some(0x42),
+        "Wave" => Some(0x43),
+        "Snake" => Some(0x44),
+        "Neon" => Some(0x45),
+        "Spot" => Some(0x46),
+        "Star" => Some(0x47),
+        "Rainbow" => Some(0x48),
+        "Slash" => Some(0x49),
+        "Zoom" => Some(0x4A),
+        "Slash1" => Some(0x4B),
+        "Slash2" => Some(0x4C),
+        "Slash3" => Some(0x4D),
+        "Slash4" => Some(0x4E),
+        "RowWave" => Some(0x50),
+        "Swiping" => Some(0x51),
+        _ => None,
+    }
+}
+
+fn feature_checksum(head: &[u8; 7]) -> u8 {
+    !head.iter().fold(0u8, |acc, b| acc.wrapping_add(*b))
+}
+
+fn feature_report(head: [u8; 7]) -> [u8; FEATURE_REPORT_LEN] {
+    let mut report = [0u8; FEATURE_REPORT_LEN];
+    report[1..8].copy_from_slice(&head);
+    report[8] = feature_checksum(&head);
+    report
+}
+
+/// The feature-report sequence for the PH18-73's `05AF:867B` keyboard,
+/// shared between the GUI and the hotkey service's login/resume replay.
+pub fn ph18_73_effect_reports(
+    effect_code: u8,
+    brightness_pct: u8,
+    speed: u8,
+    reverse: bool,
+    color: (u8, u8, u8),
+) -> Vec<[u8; FEATURE_REPORT_LEN]> {
+    let speed_byte = 10u8.saturating_sub(speed.min(9));
+    let brightness_byte = brightness_pct.min(100);
+    let dir_flag: u8 = if reverse { 0xE0 } else { 0x00 };
+    // Wave (`0x43`) carries direction + 1 in byte 7.
+    let byte7 = if effect_code == 0x43 { (reverse as u8) + 1 } else { 0 };
+    let zone_pct = if effect_code == 0x40 { 0 } else { brightness_byte };
+    vec![
+        [0x00, 0xB1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4E],
+        [0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF5],
+        feature_report([0x08, 0x02, 0x01, 0x0A, zone_pct, 0x00, 0x00]),
+        feature_report([
+            0x08,
+            0x02,
+            effect_code,
+            speed_byte,
+            brightness_byte,
+            dir_flag,
+            byte7,
+        ]),
+        feature_report([0x14, 0x00, 0x00, color.0, color.1, color.2, 0x00]),
+        feature_report([0x14, 0x00, 0x01, color.0, color.1, color.2, 0x00]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
 

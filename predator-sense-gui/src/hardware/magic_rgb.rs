@@ -1338,6 +1338,34 @@ mod tests {
 
 
 
+    /// The hotkey service replays the PH18-73 keyboard from the protocol
+    /// crate's own copy of this sequence (`sunrex::ph18_73_effect_reports`).
+    /// The two must stay byte-identical, and the saved effect name must map
+    /// to the same wire code, for every effect and parameter.
+    #[test]
+    fn the_protocol_crates_ph18_73_sequence_equals_the_guis() {
+        use KeyboardEffect::*;
+        let all = [
+            Off, Static, Breathing, Wave, Snake, Neon, Spot, Star, Rainbow, Slash, Zoom, Slash1,
+            Slash2, Slash3, Slash4, RowWave, Swiping,
+        ];
+        for effect in all {
+            let code = sunrex::effect_wire_code(&format!("{effect:?}"))
+                .unwrap_or_else(|| panic!("{effect:?} has no protocol wire code"));
+            assert_eq!(code, effect.wire_code(), "{effect:?}");
+            for (brightness, speed, reverse, color) in [
+                (0, 0, false, (0, 0, 0)),
+                (62, 4, true, (10, 20, 30)),
+                (100, 9, false, (255, 0, 128)),
+                (130, 15, true, (255, 255, 255)),
+            ] {
+                let gui = keyboard_reports(effect, brightness, speed, reverse, color, false, keyboard_quirks(0x867B));
+                let protocol = sunrex::ph18_73_effect_reports(code, brightness, speed, reverse, color);
+                assert_eq!(gui, protocol, "{effect:?} {brightness} {speed} {reverse}");
+            }
+        }
+    }
+
     #[test]
     fn the_keyboard_lookup_takes_the_vendor_interface_of_a_four_interface_board() {
         // A planted `05af:867b` with the four interfaces this chassis really

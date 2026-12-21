@@ -1127,6 +1127,10 @@ pub fn restore_saved(wake: bool, context: &str) {
     // gets the active mode's look too, also those the restore leaves alone otherwise.
     let previewed = *previewed();
     let lights = restored(all, previewed);
+    {
+        let mut set = unrestored();
+        *set = unrestored_lights(&all, &lights);
+    }
     let audio = audio_sync_for(&setup, &all, cfg.audio_sync_enabled);
     if audio == AudioSync::Stop {
         super::audio_sync::stop_and_wait();
@@ -1413,6 +1417,36 @@ fn restored(lights: Lights, previewed: LightSet) -> Lights {
     }
 }
 
+/// Lights present on the machine that [`restored`] skipped at startup/resume.
+/// Kept until the GUI writes them so [`UnlessShown`] does not treat an
+/// un-restored device as already showing the saved `config.json` state.
+/// Only the one-colour keyboard and the Darfon logo are tracked (the PH18-73
+/// lights, whose power-off/resume reset made the saved mode look "shown").
+/// The four-zone keyboard and the ENE logo are deliberately left out: other
+/// models keep their old behaviour there.
+static UNRESTORED: Mutex<LightSet> = Mutex::new(LightSet {
+    light_bar: false,
+    keyboard: false,
+    palette_keyboard: false,
+    four_zone_keyboard: false,
+    magic_keyboard: false,
+    magic_logo: false,
+    cover_logo: false,
+});
+
+fn unrestored() -> MutexGuard<'static, LightSet> {
+    UNRESTORED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unrestored_lights(all: &Lights, kept: &Lights) -> LightSet {
+    LightSet {
+        magic_keyboard: all.hw.keyboard == Some(KeyboardKind::OneColour)
+            && kept.hw.keyboard.is_none(),
+        magic_logo: all.hw.logo == Some(LogoKind::Darfon) && kept.hw.logo.is_none(),
+        ..LightSet::default()
+    }
+}
+
 /// What Audio Sync does once the lights show a setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioSync {
@@ -1580,6 +1614,7 @@ fn apply_mode_as(change: ModeChange, preview: bool, rewrite_keyboard: bool, cont
     if !preview {
         rewrite = rewrite.union(*previewed());
     }
+    rewrite = rewrite.union(*unrestored());
     let Some((setup, applied, wrote)) = apply_mode_with(
         &mut SystemWriters,
         &cfg,
@@ -1596,6 +1631,10 @@ fn apply_mode_as(change: ModeChange, preview: bool, rewrite_keyboard: bool, cont
     {
         let mut set = previewed();
         *set = after_apply(*set, preview, wrote);
+    }
+    {
+        let mut set = unrestored();
+        *set = set.without(wrote);
     }
     run_audio_sync(audio);
     *shown() = Some(Shown {
@@ -3046,6 +3085,61 @@ mod tests {
         );
         assert_eq!(*log.borrow(), ["renderer stop"]);
         assert!(!applied.wrote_anything());
+    }
+
+    #[test]
+    fn skipped_restore_lights_are_marked_unrestored_until_written() {
+        use crate::hardware::effects::themes::{BarKind, LogoKind};
+        let ph18_73 = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::OneColour),
+            bar: Some(BarKind::OneColour),
+            logo: Some(LogoKind::Darfon),
+        });
+        let kept = restored(ph18_73, LightSet::default());
+        let skipped = unrestored_lights(&ph18_73, &kept);
+        assert!(skipped.magic_keyboard);
+        assert!(skipped.magic_logo);
+        assert!(!skipped.light_bar);
+        assert!(!skipped.four_zone_keyboard);
+        assert!(!skipped.cover_logo);
+    }
+
+    #[test]
+    fn four_zone_keyboard_and_ene_logo_are_never_marked_unrestored() {
+        use crate::hardware::effects::themes::{BarKind, LogoKind};
+        let ph315 = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::Zones4),
+            bar: Some(BarKind::OneColour),
+            logo: Some(LogoKind::Ene),
+        });
+        let kept = restored(ph315, LightSet::default());
+        assert_eq!(unrestored_lights(&ph315, &kept), LightSet::default());
+    }
+
+    #[test]
+    fn restored_lights_are_not_marked_unrestored() {
+        use crate::hardware::effects::themes::{BarKind, LogoKind};
+        let ph18_73 = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::OneColour),
+            bar: Some(BarKind::OneColour),
+            logo: Some(LogoKind::Darfon),
+        });
+        // "Show on my laptop" put both in the restore's hands again.
+        let previewed = LightSet {
+            magic_keyboard: true,
+            magic_logo: true,
+            ..LightSet::default()
+        };
+        let kept = restored(ph18_73, previewed);
+        assert_eq!(unrestored_lights(&ph18_73, &kept), LightSet::default());
+        // Unrelated lights (per-key keyboard, WMI logo) are restored always.
+        let per_key = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::PerKey),
+            bar: None,
+            logo: Some(LogoKind::Wmi),
+        });
+        let kept = restored(per_key, LightSet::default());
+        assert_eq!(unrestored_lights(&per_key, &kept), LightSet::default());
     }
 
     /// Audio Sync runs while the lights show the four-zone keyboard's zone colours, lit, from
