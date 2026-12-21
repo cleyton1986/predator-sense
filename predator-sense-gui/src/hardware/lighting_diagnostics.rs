@@ -187,14 +187,18 @@ pub fn parse_report_descriptor(descriptor: &[u8]) -> DescriptorSummary {
             },
             // Local items.
             2 => {
-                if tag == 0x0 {
-                    if size == 4 {
-                        let page = (value >> 16) as u16;
-                        push_page(&mut summary.usage_pages, page);
+                // Usage (0), Usage Minimum (1) and Usage Maximum (2) carry
+                // the usage page in their upper 16 bits when the item is 32
+                // bits wide (HID 1.11, 6.2.2.8). Every such page is recorded,
+                // so a hostile descriptor cannot hide a keyboard page there.
+                if size == 4 && tag <= 0x2 {
+                    let page = (value >> 16) as u16;
+                    push_page(&mut summary.usage_pages, page);
+                    if tag == 0x0 {
                         local_usages.push((Some(page), value as u16));
-                    } else {
-                        local_usages.push((None, value as u16));
                     }
+                } else if tag == 0x0 {
+                    local_usages.push((None, value as u16));
                 }
             }
             // Reserved item type.

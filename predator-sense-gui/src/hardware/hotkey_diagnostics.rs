@@ -616,6 +616,28 @@ mod tests {
     }
 
     #[test]
+    fn a_keyboard_page_hidden_in_a_32_bit_usage_range_closes_the_gate() {
+        // Vendor application collection whose Usage Minimum / Maximum are
+        // 32-bit items naming page 0x07 in their upper half.
+        let hostile: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x1B, 0x04, 0x00, 0x07, 0x00, 0x2B, 0xE7,
+            0x00, 0x07, 0x00, 0x81, 0x02, 0xC0,
+        ];
+        let parsed = parse_report_descriptor(hostile);
+        assert!(parsed.has_usage_page(0x07));
+        assert_eq!(eligibility(&parsed), Eligibility::RefusedKeyboard);
+        // Only the Maximum carries the page.
+        let max_only: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x19, 0x04, 0x2B, 0xE7, 0x00, 0x07, 0x00,
+            0x81, 0x02, 0xC0,
+        ];
+        assert_eq!(
+            eligibility(&parse_report_descriptor(max_only)),
+            Eligibility::RefusedKeyboard
+        );
+    }
+
+    #[test]
     fn seconds_default_and_bounds() {
         assert_eq!(parse_seconds(&[]), Ok(15));
         assert_eq!(parse_seconds(&args(&["--seconds", "1"])), Ok(1));
