@@ -7,11 +7,11 @@
 //! - Nothing happens without the explicit `--diagnose-hotkey` switch.
 //! - Nodes are opened read-only (`O_RDONLY | O_NONBLOCK`). No `write()`, no
 //!   ioctl, no feature or output report is ever sent.
-//! - Only hidraw nodes whose top-level collections are all vendor-defined
-//!   usage pages (`>= 0xFF00`) are read. A node that also carries a standard
-//!   collection (keyboard, keypad, mouse, touchpad, consumer control) or any
-//!   keyboard usage (page `0x07`) is never opened. This tool must not be able
-//!   to record what the user types.
+//! - Only hidraw nodes whose descriptor uses vendor-defined usage pages
+//!   (`>= 0xFF00`) and nothing else are read: every usage page and every
+//!   collection, at any depth, must be vendor-defined. A node that also
+//!   carries a standard page (keyboard, keypad, mouse, touchpad, consumer
+//!   control, ...) is never opened.
 //! - The evdev list is only read from sysfs; no `/dev/input` node is opened.
 //! - The listener asks for explicit consent on the terminal and needs a
 //!   terminal on stdin, so it cannot run unattended.
@@ -102,14 +102,24 @@ pub fn eligibility(summary: &DescriptorSummary) -> Eligibility {
     if keyboard_page || keyboard_collection {
         return Eligibility::RefusedKeyboard;
     }
-    // Every top-level collection must be vendor-defined: a node that also
-    // carries a mouse, touchpad or consumer-control collection is a general
-    // input device, and its other reports are not this tool's business.
+    // Everything the descriptor mentions must be vendor-defined: every usage
+    // page anywhere (a standard page such as 0x01 or 0x0C is refused too) and
+    // every collection of any type or depth, not only the top-level
+    // Application ones. A node that also carries a mouse, touchpad or
+    // consumer-control part is a general input device.
     let all_vendor = !summary.application_collections.is_empty()
         && summary
             .application_collections
             .iter()
-            .all(|&(page, _)| page >= VENDOR_PAGE_START);
+            .all(|&(page, _)| page >= VENDOR_PAGE_START)
+        && summary
+            .collection_pages
+            .iter()
+            .all(|&page| page >= VENDOR_PAGE_START)
+        && summary
+            .usage_pages
+            .iter()
+            .all(|&page| page >= VENDOR_PAGE_START);
     if all_vendor {
         Eligibility::Vendor
     } else {
@@ -483,6 +493,7 @@ mod tests {
         DescriptorSummary {
             usage_pages: pages.to_vec(),
             application_collections: apps.to_vec(),
+            collection_pages: apps.iter().map(|&(page, _)| page).collect(),
             ..Default::default()
         }
     }
@@ -498,7 +509,7 @@ mod tests {
             Eligibility::Vendor
         );
         assert_eq!(
-            eligibility(&summary(&[0xFF00, 0x0C], &[(0xFF00, 1)])),
+            eligibility(&summary(&[0xFF00, 0xFF01], &[(0xFF00, 1)])),
             Eligibility::Vendor
         );
     }
@@ -582,6 +593,40 @@ mod tests {
         // No collection at all: nothing proves it is vendor-only.
         assert_eq!(
             eligibility(&summary(&[0xFF5A], &[])),
+            Eligibility::RefusedNoVendorPage
+        );
+    }
+
+    #[test]
+    fn any_standard_page_anywhere_refuses_the_node() {
+        // A standard page next to a vendor application collection.
+        for page in [0x01u16, 0x0C, 0x09, 0x0D, 0x00, 0xFEFF] {
+            assert_eq!(
+                eligibility(&summary(&[0xFF00, page], &[(0xFF00, 1)])),
+                Eligibility::RefusedNoVendorPage,
+                "page {page:#06x}"
+            );
+        }
+        // A standard collection that is not a top-level Application one.
+        let mut s = summary(&[0xFF00], &[(0xFF00, 1)]);
+        s.collection_pages.push(0x0C);
+        assert_eq!(eligibility(&s), Eligibility::RefusedNoVendorPage);
+        // Same through the parser: a Physical mouse collection nested in a
+        // vendor application collection, and a top-level Physical one.
+        let nested: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x02, 0xA1, 0x00, 0xC0,
+            0xC0,
+        ];
+        assert_eq!(
+            eligibility(&parse_report_descriptor(nested)),
+            Eligibility::RefusedNoVendorPage
+        );
+        let top_physical: &[u8] = &[
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x00, 0xC0, 0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01,
+            0xC0,
+        ];
+        assert_eq!(
+            eligibility(&parse_report_descriptor(top_physical)),
             Eligibility::RefusedNoVendorPage
         );
     }
