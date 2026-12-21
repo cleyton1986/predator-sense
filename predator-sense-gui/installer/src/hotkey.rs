@@ -2524,6 +2524,10 @@ fn reapply_sunrex_keyboard(config_path: &Path, logger: &mut Logger) {
     ));
 }
 
+/// Unlike the 766x keyboards (only Static and Off are replayed), this replays
+/// whatever effect the GUI saved, animations included: the keyboard falls back
+/// to its firmware Wave on power-off and resume, so putting the saved effect
+/// back is the point (kept as the PR author wrote it).
 /// The feature-report sequence that puts back what the GUI's record says the
 /// PH18-73 (`05AF:867B`) keyboard shows, or `None` without a record or with an
 /// unrecognised effect name.
