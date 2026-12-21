@@ -233,7 +233,7 @@ pub struct HidrawNode {
     pub descriptor: Option<Vec<u8>>,
 }
 
-fn uevent_value(uevent: &str, key: &str) -> Option<String> {
+pub(crate) fn uevent_value(uevent: &str, key: &str) -> Option<String> {
     uevent.lines().find_map(|line| {
         line.strip_prefix(key)
             .and_then(|rest| rest.strip_prefix('='))
