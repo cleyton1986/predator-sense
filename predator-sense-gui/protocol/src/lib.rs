@@ -2629,6 +2629,11 @@ pub mod dmi {
     /// same chips as a cover logo, so bar frames go out only on this list.
     pub const DARFON_STRIP_MODELS: &[&str] = &["PH18-73"];
 
+    /// Chassis whose `05AF:867B` Sunrex keyboard the hotkey service puts back
+    /// at login and on resume (issue #106). The USB id alone is not enough
+    /// for the replay: it writes to the device, so it stays on this list.
+    pub const PH18_73_KEYBOARD_MODELS: &[&str] = &["PH18-73"];
+
     /// True when `product_name` names one of `models`.
     ///
     /// Model codes are compared as whole whitespace-separated words, so
@@ -2715,6 +2720,14 @@ pub mod dmi {
 #[cfg(test)]
 mod dmi_tests {
     use super::dmi;
+
+    #[test]
+    fn the_ph18_73_keyboard_replay_is_gated_to_that_model_and_fails_closed() {
+        let models = dmi::PH18_73_KEYBOARD_MODELS;
+        assert!(dmi::matches_model("Predator PH18-73", models));
+        assert!(!dmi::matches_model("Predator PH315-54", models));
+        assert!(!dmi::matches_model("", models));
+    }
 
     #[test]
     fn a_model_code_matches_as_a_whole_word() {

@@ -2584,6 +2584,13 @@ fn send_ph18_73_reports(node: &Path, reports: &[[u8; sunrex::FEATURE_REPORT_LEN]
 /// animation on power-off and suspend/resume (issue #106). Nothing happens on
 /// any other machine, or without a record.
 fn reapply_ph18_73_keyboard(config_path: &Path, logger: &mut Logger) {
+    // The USB id alone is not enough: DMI must say PH18-73 too, and an
+    // unreadable DMI closes the gate.
+    if !predator_sense_protocol::dmi::product_matches(
+        predator_sense_protocol::dmi::PH18_73_KEYBOARD_MODELS,
+    ) {
+        return;
+    }
     let Some(reports) = ph18_73_reports_to_replay(&load_config(config_path)) else {
         return;
     };
