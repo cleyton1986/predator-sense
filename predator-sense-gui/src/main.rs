@@ -116,7 +116,8 @@ fn reload_css(scale: f64) {
 fn main() {
     // Claude Code hook: one lighting write, then exit - before GTK, D-Bus or
     // the single-instance claim, so it never touches a running window. The
-    // read-only lighting diagnostics print and exit the same way.
+    // read-only lighting diagnostics print and exit the same way, and so does the
+    // read-only hotkey listener.
     let mut arguments = std::env::args().skip(1);
     match arguments.next().as_deref() {
         Some(predator_sense_protocol::internal::CLAUDE_CODE_HOOK_ARGUMENT) => {
@@ -143,6 +144,16 @@ fn main() {
             };
             print!("{}", hardware::lighting_diagnostics::report(probe));
             std::process::exit(0);
+        }
+        Some(hardware::hotkey_diagnostics::DIAGNOSE_HOTKEY_ARGUMENT) => {
+            let rest: Vec<String> = arguments.collect();
+            match hardware::hotkey_diagnostics::parse_seconds(&rest) {
+                Ok(seconds) => std::process::exit(hardware::hotkey_diagnostics::run(seconds)),
+                Err(e) => {
+                    eprintln!("predator-sense: {e}");
+                    std::process::exit(2);
+                }
+            }
         }
         _ => {}
     }
