@@ -804,8 +804,6 @@ fn software_animation_chassis() -> bool {
     *CHASSIS.get_or_init(|| crate::hardware::sysinfo::product_matches(SOFT_ANIMATION_MODELS))
 }
 
-/// True on a PT14-51 whose keyboard is a `05AF:766A`-`766E`: its animations are drawn by the app,
-/// its native effects are never sent, and its backlight is blanked by the app when idle.
 /// One line saying whether the app draws this machine's keyboard animations and, if not, which
 /// of the three conditions failed, with what was read. Pure: `product` is the id of the
 /// keyboard node found (`None` when there is none), `dmi` the DMI product name.
@@ -847,6 +845,8 @@ pub fn log_software_animation_status() {
     crate::hardware::applog::info(&software_animation_report());
 }
 
+/// True on a PT14-51 whose keyboard is a `05AF:766A`-`766E`: its animations are drawn by the app,
+/// its native effects are never sent, and its backlight is blanked by the app when idle.
 pub fn software_animation_keyboard() -> bool {
     software_animation_chassis()
         && find_hidraw_with_product(DeviceKind::Keyboard)
