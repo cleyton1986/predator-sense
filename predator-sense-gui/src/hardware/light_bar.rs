@@ -127,7 +127,9 @@ impl LightBarMode {
 
     /// The modes this chassis offers, in display order (Off last).
     pub fn available() -> Vec<LightBarMode> {
-        if crate::hardware::light_bar::transport() == Some(Transport::UsbStrip) {
+        if crate::hardware::light_bar::transport() == Some(Transport::UsbStrip)
+            || is_static_only()
+        {
             return strip_modes();
         }
         let mut modes: Vec<LightBarMode> = Self::ALL
@@ -289,7 +291,30 @@ impl LightBarState {
 /// drive only a keyboard through it. Without this gate a Light bar section
 /// and capability chip appear on chassis that have no bar, where target
 /// `0x02` means nothing.
-const LIGHT_BAR_MODELS: &[&str] = &["PH16-71", "PH16-72", "PH18-72"];
+const LIGHT_BAR_MODELS: &[&str] = &["PH16-71", "PH16-72", "PH18-72", "PH315-55"];
+
+/// Chassis whose bar is confirmed only for the static colour (issue #100): on a
+/// PH315-55 the PH16-71's static frame lit the bar and changed its setting, and
+/// nothing is known of the effect ids there, so only Static and Off are offered
+/// and anything else a saved config holds is written as Static.
+const STATIC_ONLY_MODELS: &[&str] = &["PH315-55"];
+
+/// Whether this chassis's WMI bar is confirmed for the static colour alone.
+pub fn is_static_only() -> bool {
+    transport() == Some(Transport::Wmi)
+        && crate::hardware::sysinfo::product_matches(STATIC_ONLY_MODELS)
+}
+
+/// `state` with a mode the chassis has not confirmed turned into Static.
+fn confined(state: &LightBarState, static_only: bool) -> LightBarState {
+    if static_only && !matches!(state.mode, LightBarMode::Static | LightBarMode::Off) {
+        return LightBarState {
+            mode: LightBarMode::Static,
+            ..*state
+        };
+    }
+    *state
+}
 
 /// Chassis where the official app calls the bar "Infinity Mirror" (7 LEDs,
 /// extra effects). Same `AcerECLightbarController` frame and target byte as
@@ -430,7 +455,7 @@ fn frame(state: &LightBarState) -> [u8; 16] {
 fn write_frame(state: &LightBarState) -> Result<(), String> {
     match transport() {
         Some(Transport::Zones) => crate::hardware::light_bar_zones::write(state),
-        Some(Transport::Wmi) => write_wmi(state),
+        Some(Transport::Wmi) => write_wmi(&confined(state, is_static_only())),
         Some(Transport::UsbStrip) => write_strip(state),
         None => Err(no_bar_error()),
     }
@@ -554,8 +579,11 @@ pub fn apply(state: &LightBarState, wake: bool) -> Result<(), String> {
     // 2026-10-17 (Off to Static per zone, no wake frame). The strip needs no
     // wake either: it is a different controller, and its Off and Static
     // frames were seen to change the light directly on a PH18-73.
-    let needs_wake =
-        !crate::hardware::capabilities::get().light_bar_zones && transport != Transport::UsbStrip;
+    // A static-only chassis gets no Breathing frame either: its effect ids are
+    // unconfirmed, and the static frame was seen to light the bar directly.
+    let needs_wake = !crate::hardware::capabilities::get().light_bar_zones
+        && transport != Transport::UsbStrip
+        && !is_static_only();
     if wake && needs_wake && state.mode != LightBarMode::Breathing && state.mode != LightBarMode::Off {
         write_frame(&LightBarState {
             mode: LightBarMode::Breathing,
@@ -1107,6 +1135,67 @@ mod tests {
             LightBarMode::strip_light_for(&state(77)),
             StripLight::All,
             "a number this build did not write addresses both bars, as it always did"
+        );
+    }
+
+    #[test]
+    fn the_ph315_55_gets_the_bar_and_the_ph315_54_does_not() {
+        use predator_sense_protocol::dmi::matches_model;
+        assert!(matches_model("Predator PH315-55", LIGHT_BAR_MODELS));
+        assert!(matches_model("Predator PH315-55", STATIC_ONLY_MODELS));
+        // The owner's chassis and every near neighbour stay without a bar.
+        for other in [
+            "Predator PH315-54",
+            "Predator PH315-53",
+            "Predator PH315-52",
+            "Predator PH315-55s",
+            "Predator PH315-55X",
+            "Predator PH315",
+            "",
+        ] {
+            assert!(!matches_model(other, LIGHT_BAR_MODELS), "{other:?}");
+            assert!(!matches_model(other, STATIC_ONLY_MODELS), "{other:?}");
+        }
+        // The static-only list is a subset of the bar list, and the
+        // PH16-71 family keeps its full effect set.
+        assert!(STATIC_ONLY_MODELS.iter().all(|m| LIGHT_BAR_MODELS.contains(m)));
+        for m in ["PH16-71", "PH16-72", "PH18-72"] {
+            assert!(!STATIC_ONLY_MODELS.contains(&m));
+        }
+    }
+
+    #[test]
+    fn a_static_only_chassis_writes_static_whatever_was_saved() {
+        let base = LightBarState::default();
+        for mode in LightBarMode::ALL.into_iter().chain(LightBarMode::EXTENDED) {
+            let sent = confined(&LightBarState { mode, ..base }, true);
+            let expected = if mode == LightBarMode::Off {
+                LightBarMode::Off
+            } else {
+                LightBarMode::Static
+            };
+            assert_eq!(sent.mode, expected, "{mode:?}");
+            assert_eq!(sent.single(), base.single());
+            assert_eq!(sent.brightness, base.brightness);
+            // Any other chassis is untouched.
+            assert_eq!(confined(&LightBarState { mode, ..base }, false).mode, mode);
+        }
+    }
+
+    #[test]
+    fn the_ph315_55_static_frame_is_the_one_the_reporter_tested() {
+        let state = LightBarState {
+            mode: LightBarMode::Static,
+            speed: 1,
+            brightness: 100,
+            red: 255,
+            green: 0,
+            blue: 0,
+            ..LightBarState::default()
+        };
+        assert_eq!(
+            frame(&state),
+            [0xff, 0x01, 0x64, 0x00, 0x01, 0xff, 0x00, 0x00, 0x03, 0x02, 0, 0, 0, 0, 0, 0]
         );
     }
 
