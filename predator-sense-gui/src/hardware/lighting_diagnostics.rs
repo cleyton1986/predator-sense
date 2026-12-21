@@ -586,6 +586,7 @@ pub fn report(probe: bool) -> String {
             gkbbl.join(", ")
         }
     );
+    let _ = writeln!(out, "{}", crate::hardware::magic_rgb::software_animation_report());
     let _ = writeln!(out);
 
     format_detection(&detect_for_report(), &mut out);

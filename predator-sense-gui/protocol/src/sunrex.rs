@@ -202,13 +202,16 @@ pub fn direct_frame_slots(slots: &[(u8, u8, u8)], brightness_pct: u8) -> DirectF
     }
 }
 
-/// The one keyboard the software animations are confirmed to be wanted on:
-/// the PT14-51's `05AF:766D`, whose native effect bytes darken one more
-/// seventh of the keys per click (issue #76). The other `766x` ids share the
-/// per-key frame but nobody has reported on their effects, so they keep the
-/// native sequence. The caller adds the DMI gate.
+/// The keyboards the software animations are wanted on: the PT14-51's
+/// `05AF:766A`-`766E` (the same family as [`is_direct_keyboard`]), whose native
+/// effect bytes darken one more seventh of the keys per click (issue #76). The
+/// range, not just `766D`: the first owner to test (G-911) has a `766D`, but the
+/// second (PargsZ) has a `766A` on the same PT14-51 chassis and the same symptom,
+/// so the gate that only took `766D` left his keyboard on the native sequence.
+/// Both ids carry the identical four descriptors. Other vendors and ids outside
+/// the family keep the native sequence. The caller adds the DMI gate.
 pub fn is_software_animation_keyboard(vendor: u16, product: u16) -> bool {
-    vendor == VENDOR && product == 0x766D
+    is_direct_keyboard(vendor, product)
 }
 
 /// Sends `frame` in the driver's order and with its pauses: init (output),
@@ -268,9 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn software_animation_is_for_the_766d_only() {
-        assert!(is_software_animation_keyboard(VENDOR, 0x766D));
-        for product in [0x766A, 0x766B, 0x766C, 0x766E, 0x666D, 0x866D, 0x7669] {
+    fn software_animation_is_for_the_766a_to_766e_family() {
+        // 766D measured (G-911), 766A reported (PargsZ, issue #76)
+        for product in 0x766A..=0x766E {
+            assert!(is_software_animation_keyboard(VENDOR, product), "{product:#x}");
+        }
+        for product in [0x666D, 0x866D, 0x7669, 0x766F, 0x666A, 0x867A] {
             assert!(!is_software_animation_keyboard(VENDOR, product), "{product:#x}");
         }
         assert!(!is_software_animation_keyboard(0x0D62, 0x766D));

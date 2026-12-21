@@ -789,12 +789,12 @@ fn send_direct_frame(file: &File, path: &Path, frame: &sunrex::DirectFrame) -> R
     Ok(())
 }
 
-/// The chassis whose `05AF:766D` keyboard is animated by the app (issue #76).
+/// The chassis whose `05AF:766A`-`766E` keyboard is animated by the app (issue #76).
 const SOFT_ANIMATION_MODELS: &[&str] = &["PT14-51"];
 
-/// Whether `product` on this chassis is the one keyboard that gets software animations: the
-/// `05AF:766D` (`sunrex::is_software_animation_keyboard`) of a PT14-51. Both must hold; the
-/// chassis answer comes in so a test can cover every pair.
+/// Whether `product` on this chassis is a keyboard that gets software animations: the
+/// `05AF:766A`-`766E` (`sunrex::is_software_animation_keyboard`) of a PT14-51. Both must hold;
+/// the chassis answer comes in so a test can cover every pair.
 fn software_animation_for(product: u16, chassis_matches: bool) -> bool {
     chassis_matches && sunrex::is_software_animation_keyboard(KEYBOARD_VENDOR, product)
 }
@@ -804,8 +804,49 @@ fn software_animation_chassis() -> bool {
     *CHASSIS.get_or_init(|| crate::hardware::sysinfo::product_matches(SOFT_ANIMATION_MODELS))
 }
 
-/// True on a PT14-51 whose keyboard is the `05AF:766D`: its animations are drawn by the app,
+/// True on a PT14-51 whose keyboard is a `05AF:766A`-`766E`: its animations are drawn by the app,
 /// its native effects are never sent, and its backlight is blanked by the app when idle.
+/// One line saying whether the app draws this machine's keyboard animations and, if not, which
+/// of the three conditions failed, with what was read. Pure: `product` is the id of the
+/// keyboard node found (`None` when there is none), `dmi` the DMI product name.
+pub fn software_animation_verdict(product: Option<u16>, chassis_matches: bool, dmi: &str) -> String {
+    let keyboard = match product {
+        Some(p) => format!("{KEYBOARD_VENDOR:04X}:{p:04X}"),
+        None => "none found".to_string(),
+    };
+    let on = product.is_some_and(|p| software_animation_for(p, chassis_matches));
+    let accepted = SOFT_ANIMATION_MODELS.join(", ");
+    if on {
+        return format!(
+            "Software animation: ACTIVE (keyboard {keyboard}, DMI product_name {dmi:?})"
+        );
+    }
+    let why = match product {
+        None => "no Sunrex keyboard node was found".to_string(),
+        Some(p) if !sunrex::is_software_animation_keyboard(KEYBOARD_VENDOR, p) => {
+            "the keyboard id is not in 05AF:766A-766E".to_string()
+        }
+        Some(_) => format!("the DMI product_name has no whole word equal to {accepted}"),
+    };
+    format!(
+        "Software animation: inactive, {why} (keyboard {keyboard}, DMI product_name {dmi:?}, needs 05AF:766A-766E on {accepted})"
+    )
+}
+
+/// [`software_animation_verdict`] for this machine, as read now.
+pub fn software_animation_report() -> String {
+    software_animation_verdict(
+        find_hidraw_with_product(DeviceKind::Keyboard).map(|(_, product)| product),
+        software_animation_chassis(),
+        predator_sense_protocol::dmi::product_name(),
+    )
+}
+
+/// Writes [`software_animation_report`] to the app log, once per start.
+pub fn log_software_animation_status() {
+    crate::hardware::applog::info(&software_animation_report());
+}
+
 pub fn software_animation_keyboard() -> bool {
     software_animation_chassis()
         && find_hidraw_with_product(DeviceKind::Keyboard)
@@ -933,7 +974,7 @@ pub fn set_keyboard_effect(
     let file = open_node(DeviceKind::Keyboard, &path)?;
     let per_key_family = find_hidraw_direct_keyboard().is_some();
     if software_animation_for(product, software_animation_chassis()) {
-        // The PT14-51's 766D: the native effects darken the keys one seventh at a time, so
+        // The PT14-51's 766A-766E: the native effects darken the keys one seventh at a time, so
         // they are never sent. Whatever ran before ends first, then Breathing and Wave are
         // drawn here and everything else is a frame (issue #76).
         SOFT_ANIMATION.stop(false);
@@ -1131,14 +1172,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn software_animation_needs_the_766d_and_a_pt14_51_chassis() {
-        // the one pair
-        assert!(software_animation_for(0x766D, true));
+    fn the_verdict_names_which_condition_failed() {
+        let on = software_animation_verdict(Some(0x766A), true, "Predator PT14-51");
+        assert!(on.contains("ACTIVE") && on.contains("05AF:766A"), "{on}");
+        let no_node = software_animation_verdict(None, true, "PT14-51");
+        assert!(no_node.contains("inactive") && no_node.contains("no Sunrex keyboard"), "{no_node}");
+        let wrong_id = software_animation_verdict(Some(0x666A), true, "PT14-51");
+        assert!(wrong_id.contains("not in 05AF:766A-766E") && wrong_id.contains("05AF:666A"), "{wrong_id}");
+        let wrong_dmi = software_animation_verdict(Some(0x766D), false, "Predator PT14-52T");
+        assert!(wrong_dmi.contains("DMI product_name has no whole word"), "{wrong_dmi}");
+        assert!(wrong_dmi.contains("Predator PT14-52T"), "{wrong_dmi}");
+    }
+
+    #[test]
+    fn software_animation_needs_the_766_family_and_a_pt14_51_chassis() {
+        // the pairs: 766D measured, 766A reported (issue #76)
+        for product in 0x766A..=0x766E {
+            assert!(software_animation_for(product, true), "{product:#x}");
+            assert!(!software_animation_for(product, false), "{product:#x}");
+        }
         // right keyboard, wrong chassis (a 766D in another model keeps the native path)
         assert!(!software_animation_for(0x766D, false));
         // right chassis, any other keyboard of the family or of another generation
         for product in [
-            0x766A, 0x766B, 0x766C, 0x766E, 0x666A, 0x666D, 0x866D, 0x767D, 0x867D, 0x668A, 0x7669,
+            0x666A, 0x666D, 0x866D, 0x767D, 0x867D, 0x668A, 0x7669, 0x766F,
         ] {
             assert!(!software_animation_for(product, true), "{product:#x}");
             assert!(!software_animation_for(product, false), "{product:#x}");

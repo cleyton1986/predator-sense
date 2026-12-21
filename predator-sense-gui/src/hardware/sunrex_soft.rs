@@ -1,4 +1,4 @@
-//! Software animations for the PT14-51's `05AF:766D` keyboard (issue #76).
+//! Software animations for the PT14-51's `05AF:766A-766E` keyboard (issue #76).
 //!
 //! That keyboard shows a solid colour and Off through the per-key frame, but the native effect
 //! sequence (`08 02 <effect>`) leaves it in per-key mode: every click darkens one more seventh

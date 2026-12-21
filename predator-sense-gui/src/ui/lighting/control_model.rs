@@ -374,7 +374,7 @@ impl Context {
     }
 }
 
-/// The one-colour keyboard's effects. On the PT14-51's `05AF:766D` (`software_animation`) only
+/// The one-colour keyboard's effects. On the PT14-51's `05AF:766A-766E` (`software_animation`) only
 /// the ones the app draws itself: its native effects darken the keys one seventh at a time
 /// (issue #76).
 pub fn one_colour_effects(software_animation: bool) -> Vec<KeyboardEffect> {
