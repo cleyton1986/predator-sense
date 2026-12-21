@@ -158,8 +158,19 @@ pub fn format_report(elapsed: Duration, node: &str, bytes: &[u8]) -> String {
     )
 }
 
+/// Drops control characters (ESC, CR, ...) from text a device supplied, so a
+/// hostile name cannot drive the terminal of the user running this as root,
+/// and cannot garble the output that is pasted into an issue.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// One hidraw node as listed, with the decision taken for it.
 struct Listed {
+    /// Raw `HID_ID` and descriptor as read, kept to detect a node that was
+    /// replaced between the listing and the open.
+    hid_id: Option<String>,
+    descriptor: Option<Vec<u8>>,
     name: String,
     vid_pid: String,
     hid_name: String,
@@ -189,52 +200,67 @@ fn list_hidraw() -> Vec<Listed> {
         })
         .unwrap_or_default();
     names.sort_by_key(|name| hidraw_index(name));
-    names
-        .into_iter()
-        .map(|name| {
-            let device = Path::new(HIDRAW_CLASS).join(&name).join("device");
-            let uevent = fs::read_to_string(device.join("uevent")).ok();
-            let hid_id = uevent.as_deref().and_then(|u| uevent_value(u, "HID_ID"));
-            let bluetooth = hid_id.as_deref().is_some_and(|id| id.starts_with("0005:"));
-            let hid_name = if bluetooth {
-                "(Bluetooth device, name not shown)".to_string()
-            } else {
-                uevent
-                    .as_deref()
-                    .and_then(|u| uevent_value(u, "HID_NAME"))
-                    .unwrap_or_else(|| "(unreadable)".to_string())
-            };
-            let vid_pid = hid_id
-                .as_deref()
-                .and_then(vid_pid_from_hid_id)
-                .unwrap_or_else(|| "(unknown)".to_string());
-            let summary = fs::read(device.join("report_descriptor"))
-                .ok()
-                .map(|d| parse_report_descriptor(&d));
-            let (pages, eligibility) = match &summary {
-                Some(summary) => (
-                    summary
-                        .usage_pages
-                        .iter()
-                        .map(|p| format!("0x{p:04X}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    eligibility(summary),
-                ),
-                None => (
-                    "(descriptor unreadable)".to_string(),
-                    Eligibility::RefusedMalformed,
-                ),
-            };
-            Listed {
-                name,
-                vid_pid,
-                hid_name,
-                pages,
-                eligibility,
-            }
-        })
-        .collect()
+    names.into_iter().map(inspect_hidraw).collect()
+}
+
+/// Reads one hidraw node from sysfs and decides whether it may be opened.
+/// `name` must already be a validated `hidraw<digits>`.
+fn inspect_hidraw(name: String) -> Listed {
+    let device = Path::new(HIDRAW_CLASS).join(&name).join("device");
+    let uevent = fs::read_to_string(device.join("uevent")).ok();
+    let hid_id = uevent.as_deref().and_then(|u| uevent_value(u, "HID_ID"));
+    let bluetooth = hid_id.as_deref().is_some_and(|id| id.starts_with("0005:"));
+    let hid_name = if bluetooth {
+        "(Bluetooth device, name not shown)".to_string()
+    } else {
+        uevent
+            .as_deref()
+            .and_then(|u| uevent_value(u, "HID_NAME"))
+            .map(|n| printable(&n))
+            .unwrap_or_else(|| "(unreadable)".to_string())
+    };
+    let vid_pid = hid_id
+        .as_deref()
+        .and_then(vid_pid_from_hid_id)
+        .unwrap_or_else(|| "(unknown)".to_string());
+    let descriptor = fs::read(device.join("report_descriptor")).ok();
+    let summary = descriptor.as_deref().map(parse_report_descriptor);
+    let (pages, eligibility) = match &summary {
+        Some(summary) => (
+            summary
+                .usage_pages
+                .iter()
+                .map(|p| format!("0x{p:04X}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            eligibility(summary),
+        ),
+        None => (
+            "(descriptor unreadable)".to_string(),
+            Eligibility::RefusedMalformed,
+        ),
+    };
+    Listed {
+        hid_id,
+        descriptor,
+        name,
+        vid_pid,
+        hid_name,
+        pages,
+        eligibility,
+    }
+}
+
+/// True when `now`, read again just before the open, is the node that was
+/// listed and approved: same `HID_ID`, byte-identical descriptor, still
+/// eligible. A `hidrawN` number can be reused by another device while the
+/// prompt waits for a person.
+fn still_the_listed_node(listed: &Listed, now: &Listed) -> bool {
+    now.eligibility == Eligibility::Vendor
+        && listed.hid_id.is_some()
+        && listed.hid_id == now.hid_id
+        && listed.descriptor.is_some()
+        && listed.descriptor == now.descriptor
 }
 
 /// The evdev nodes the kernel lists, from sysfs only. Nothing is opened.
@@ -262,7 +288,7 @@ fn list_evdev() -> Vec<String> {
             let device = Path::new(INPUT_CLASS).join(&name).join("device");
             let read = |file: &str| {
                 fs::read_to_string(device.join(file))
-                    .map(|s| s.trim().to_string())
+                    .map(|s| printable(s.trim()))
                     .ok()
             };
             let bus = read("id/bustype").unwrap_or_default();
@@ -325,11 +351,25 @@ fn format_inventory(listed: &[Listed], evdev: &[String]) -> String {
 fn consent_text(seconds: u64, nodes: usize) -> String {
     format!(
         "\nThis will open {nodes} hidraw node(s) read-only for {seconds} s and print the bytes of\n\
-         every report they send. It writes nothing to any device. Nodes that are also\n\
-         keyboards are never opened, so what you type is not recorded.\n\
+         every report they send. It writes nothing to any device.\n\
+         Only nodes that declare vendor-defined usages and nothing else are opened.\n\
+         Nodes that are also a keyboard, mouse, touchpad or consumer control are never opened.\n\
+         Even so, a vendor-only node can carry data from other peripherals (macro or\n\
+         analog keyboards, wireless receivers), so avoid typing while it listens and\n\
+         read the output before you paste it anywhere public.\n\
          Press the PredatorSense key a few times while it listens.\n\
          Press Enter to start, or Ctrl+C to cancel: "
     )
+}
+
+/// `read_line` returns 0 at end of input (Ctrl+D, closed terminal): that is
+/// not an answer, only Enter is.
+fn consent_given(bytes_read: usize) -> Result<(), String> {
+    if bytes_read == 0 {
+        Err("no answer (end of input), cancelled; nothing was opened".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Asks for the Enter key. Refuses without a terminal, so a script cannot
@@ -341,11 +381,16 @@ fn ask_consent(seconds: u64, nodes: usize) -> Result<(), String> {
     print!("{}", consent_text(seconds, nodes));
     let _ = io::Write::flush(&mut io::stdout());
     let mut line = String::new();
-    io::stdin()
+    let read = io::stdin()
         .lock()
         .read_line(&mut line)
         .map_err(|e| format!("could not read the answer: {e}"))?;
-    Ok(())
+    consent_given(read)
+}
+
+/// poll() reports an error, hang-up or invalid fd with nothing left to read.
+fn node_is_gone(revents: i16) -> bool {
+    revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 && revents & libc::POLLIN == 0
 }
 
 struct Open {
@@ -389,19 +434,37 @@ pub fn run(seconds: u64) -> i32 {
 
     let mut open: Vec<Open> = Vec::new();
     for node in &candidates {
-        // The name was validated by `list_hidraw`: `hidraw<digits>`.
+        // The name was validated by `list_hidraw`: `hidraw<digits>`. The
+        // prompt can wait for a person for any time, and the kernel may reuse
+        // the number for another device meanwhile: read the node again and
+        // open it only if it is still the one that was approved.
+        if !still_the_listed_node(node, &inspect_hidraw(node.name.clone())) {
+            println!(
+                "{}: changed since it was listed (replaced or no longer vendor-only), not opened.",
+                node.name
+            );
+            continue;
+        }
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(Path::new("/dev").join(&node.name))
         {
-            Ok(file) => open.push(Open {
-                name: node.name.clone(),
-                file,
-                printed: 0,
-                suppressed_noted: false,
-                reports: 0,
-            }),
+            Ok(file) => {
+                // Checked again after the open, so a swap during it is caught
+                // too: nothing was read yet, the file is dropped and closed.
+                if !still_the_listed_node(node, &inspect_hidraw(node.name.clone())) {
+                    println!("{}: changed while opening, closed unread.", node.name);
+                    continue;
+                }
+                open.push(Open {
+                    name: node.name.clone(),
+                    file,
+                    printed: 0,
+                    suppressed_noted: false,
+                    reports: 0,
+                });
+            }
             Err(e) => println!("{}: could not open read-only: {e}", node.name),
         }
     }
@@ -422,7 +485,7 @@ pub fn run(seconds: u64) -> i32 {
     let mut buffer = vec![0u8; READ_BUFFER_LEN];
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || open.is_empty() {
             break;
         }
         let wait_ms = (deadline - now).as_millis().min(250) as i32;
@@ -446,7 +509,14 @@ pub fn run(seconds: u64) -> i32 {
             );
             return 1;
         }
+        let mut gone: Vec<String> = Vec::new();
         for (node, fd) in open.iter_mut().zip(&fds) {
+            if node_is_gone(fd.revents) {
+                // Unplugged or revoked: poll would return at once forever.
+                println!("{}: the node went away, no longer listened to.", node.name);
+                gone.push(node.name.clone());
+                continue;
+            }
             if fd.revents & libc::POLLIN == 0 {
                 continue;
             }
@@ -468,7 +538,11 @@ pub fn run(seconds: u64) -> i32 {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => println!("{}: read failed: {e}", node.name),
             }
+            // Data and a hang-up can arrive together: the data was read above,
+            // the next poll reports the hang-up alone and removes the node.
         }
+        // A closed fd must not stay in the next poll.
+        open.retain_mut(|node| !gone.contains(&node.name));
     }
 
     println!("\nsummary:");
@@ -682,6 +756,75 @@ mod tests {
         );
     }
 
+    fn listed(hid_id: Option<&str>, descriptor: Option<&[u8]>, e: Eligibility) -> Listed {
+        Listed {
+            hid_id: hid_id.map(str::to_string),
+            descriptor: descriptor.map(<[u8]>::to_vec),
+            name: "hidraw4".into(),
+            vid_pid: String::new(),
+            hid_name: String::new(),
+            pages: String::new(),
+            eligibility: e,
+        }
+    }
+
+    #[test]
+    fn a_node_replaced_before_the_open_is_not_opened() {
+        let id = "0003:00001025:0000174B";
+        let d: &[u8] = &[0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0];
+        let approved = listed(Some(id), Some(d), Eligibility::Vendor);
+        // Same node.
+        assert!(still_the_listed_node(
+            &approved,
+            &listed(Some(id), Some(d), Eligibility::Vendor)
+        ));
+        // Another device took the number: other HID_ID.
+        assert!(!still_the_listed_node(
+            &approved,
+            &listed(Some("0003:000004F2:00000117"), Some(d), Eligibility::Vendor)
+        ));
+        // Same id, other descriptor.
+        let other: &[u8] = &[0x06, 0x01, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0];
+        assert!(!still_the_listed_node(
+            &approved,
+            &listed(Some(id), Some(other), Eligibility::Vendor)
+        ));
+        // No longer eligible, vanished (unreadable) or never readable.
+        assert!(!still_the_listed_node(
+            &approved,
+            &listed(Some(id), Some(d), Eligibility::RefusedKeyboard)
+        ));
+        assert!(!still_the_listed_node(
+            &approved,
+            &listed(None, None, Eligibility::RefusedMalformed)
+        ));
+        let unreadable = listed(None, None, Eligibility::Vendor);
+        assert!(!still_the_listed_node(&unreadable, &unreadable));
+    }
+
+    #[test]
+    fn end_of_input_is_not_consent() {
+        assert!(consent_given(0).is_err());
+        assert!(consent_given(1).is_ok());
+    }
+
+    #[test]
+    fn control_characters_from_a_device_are_dropped() {
+        assert_eq!(printable("Evil\x1b[2J\rKeyboard\x07\n"), "Evil[2JKeyboard");
+        assert_eq!(printable("Acer ACPI0C50"), "Acer ACPI0C50");
+    }
+
+    #[test]
+    fn a_vanished_node_is_dropped_but_pending_data_is_read_first() {
+        assert!(node_is_gone(libc::POLLERR));
+        assert!(node_is_gone(libc::POLLHUP));
+        assert!(node_is_gone(libc::POLLNVAL));
+        assert!(node_is_gone(libc::POLLERR | libc::POLLHUP));
+        assert!(!node_is_gone(libc::POLLIN));
+        assert!(!node_is_gone(libc::POLLIN | libc::POLLHUP));
+        assert!(!node_is_gone(0));
+    }
+
     #[test]
     fn seconds_default_and_bounds() {
         assert_eq!(parse_seconds(&[]), Ok(15));
@@ -732,6 +875,8 @@ mod tests {
         let text = consent_text(15, 2);
         assert!(text.contains("read-only"));
         assert!(text.contains("never opened"));
+        assert!(text.contains("read the output before you paste"));
+        assert!(!text.contains("not recorded"));
         assert!(text.contains("2 hidraw node(s)"));
         assert!(text.contains("15 s"));
     }
@@ -740,6 +885,8 @@ mod tests {
     fn the_inventory_marks_what_is_opened_and_what_is_not() {
         let listed = vec![
             Listed {
+                hid_id: None,
+                descriptor: None,
                 name: "hidraw1".into(),
                 vid_pid: "1025:174B".into(),
                 hid_name: "ACPI0C50".into(),
@@ -747,6 +894,8 @@ mod tests {
                 eligibility: Eligibility::Vendor,
             },
             Listed {
+                hid_id: None,
+                descriptor: None,
                 name: "hidraw2".into(),
                 vid_pid: "04F2:0117".into(),
                 hid_name: "Chicony".into(),
