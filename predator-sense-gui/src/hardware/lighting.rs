@@ -1420,6 +1420,10 @@ fn restored(lights: Lights, previewed: LightSet) -> Lights {
 /// Lights present on the machine that [`restored`] skipped at startup/resume.
 /// Kept until the GUI writes them so [`UnlessShown`] does not treat an
 /// un-restored device as already showing the saved `config.json` state.
+/// Only the one-colour keyboard and the Darfon logo are tracked (the PH18-73
+/// lights, whose power-off/resume reset made the saved mode look "shown").
+/// The four-zone keyboard and the ENE logo are deliberately left out: other
+/// models keep their old behaviour there.
 static UNRESTORED: Mutex<LightSet> = Mutex::new(LightSet {
     light_bar: false,
     keyboard: false,
@@ -1436,12 +1440,9 @@ fn unrestored() -> MutexGuard<'static, LightSet> {
 
 fn unrestored_lights(all: &Lights, kept: &Lights) -> LightSet {
     LightSet {
-        four_zone_keyboard: all.hw.keyboard == Some(KeyboardKind::Zones4)
-            && kept.hw.keyboard.is_none(),
         magic_keyboard: all.hw.keyboard == Some(KeyboardKind::OneColour)
             && kept.hw.keyboard.is_none(),
         magic_logo: all.hw.logo == Some(LogoKind::Darfon) && kept.hw.logo.is_none(),
-        cover_logo: all.hw.logo == Some(LogoKind::Ene) && kept.hw.logo.is_none(),
         ..LightSet::default()
     }
 }
@@ -3099,6 +3100,46 @@ mod tests {
         assert!(skipped.magic_keyboard);
         assert!(skipped.magic_logo);
         assert!(!skipped.light_bar);
+        assert!(!skipped.four_zone_keyboard);
+        assert!(!skipped.cover_logo);
+    }
+
+    #[test]
+    fn four_zone_keyboard_and_ene_logo_are_never_marked_unrestored() {
+        use crate::hardware::effects::themes::{BarKind, LogoKind};
+        let ph315 = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::Zones4),
+            bar: Some(BarKind::OneColour),
+            logo: Some(LogoKind::Ene),
+        });
+        let kept = restored(ph315, LightSet::default());
+        assert_eq!(unrestored_lights(&ph315, &kept), LightSet::default());
+    }
+
+    #[test]
+    fn restored_lights_are_not_marked_unrestored() {
+        use crate::hardware::effects::themes::{BarKind, LogoKind};
+        let ph18_73 = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::OneColour),
+            bar: Some(BarKind::OneColour),
+            logo: Some(LogoKind::Darfon),
+        });
+        // "Show on my laptop" put both in the restore's hands again.
+        let previewed = LightSet {
+            magic_keyboard: true,
+            magic_logo: true,
+            ..LightSet::default()
+        };
+        let kept = restored(ph18_73, previewed);
+        assert_eq!(unrestored_lights(&ph18_73, &kept), LightSet::default());
+        // Unrelated lights (per-key keyboard, WMI logo) are restored always.
+        let per_key = Lights::from(Hardware {
+            keyboard: Some(KeyboardKind::PerKey),
+            bar: None,
+            logo: Some(LogoKind::Wmi),
+        });
+        let kept = restored(per_key, LightSet::default());
+        assert_eq!(unrestored_lights(&per_key, &kept), LightSet::default());
     }
 
     /// Audio Sync runs while the lights show the four-zone keyboard's zone colours, lit, from
