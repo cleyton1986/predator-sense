@@ -430,6 +430,9 @@ fn build_main_ui(app: &adw::Application, window: &gtk::ApplicationWindow) {
         // switched-off logger and lost - including the one that says which
         // mode-key cycles the power policy came up with.
         crate::hardware::applog::set_enabled(cfg.debug_logging);
+        // Whether the keyboard animations are drawn by the app, and why not when they are
+        // not (issue #76): the id and DMI it read are in the line.
+        crate::hardware::magic_rgb::log_software_animation_status();
         crate::hardware::alerts::set_enabled(cfg.temp_alerts);
         crate::hardware::alerts::set_threshold_c(cfg.temp_alert_c);
         crate::hardware::power_profile::set_action(cfg.power_source_action());
