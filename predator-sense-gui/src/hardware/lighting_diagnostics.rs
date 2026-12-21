@@ -60,6 +60,9 @@ pub struct DescriptorSummary {
     pub usage_pages: Vec<u16>,
     /// `(usage page, usage)` of each top-level Application collection.
     pub application_collections: Vec<(u16, u16)>,
+    /// Usage page of every collection at any depth and of any type
+    /// (Physical, Application, Logical, ...), without duplicates.
+    pub collection_pages: Vec<u16>,
     /// `(report ID, size in bytes)` of each feature report, report ID 0 when
     /// the descriptor uses none. The size excludes the report ID byte.
     pub feature_reports: Vec<(u8, usize)>,
@@ -135,12 +138,13 @@ pub fn parse_report_descriptor(descriptor: &[u8]) -> DescriptorSummary {
                 match tag {
                     // Collection.
                     0xA => {
+                        let (page, usage) = match local_usages.first() {
+                            Some(&(Some(page), usage)) => (page, usage),
+                            Some(&(None, usage)) => (global.usage_page, usage),
+                            None => (global.usage_page, 0),
+                        };
+                        push_page(&mut summary.collection_pages, page);
                         if depth == 0 && value == 0x01 {
-                            let (page, usage) = match local_usages.first() {
-                                Some(&(Some(page), usage)) => (page, usage),
-                                Some(&(None, usage)) => (global.usage_page, usage),
-                                None => (global.usage_page, 0),
-                            };
                             summary.application_collections.push((page, usage));
                         }
                         depth += 1;
@@ -187,14 +191,18 @@ pub fn parse_report_descriptor(descriptor: &[u8]) -> DescriptorSummary {
             },
             // Local items.
             2 => {
-                if tag == 0x0 {
-                    if size == 4 {
-                        let page = (value >> 16) as u16;
-                        push_page(&mut summary.usage_pages, page);
+                // Usage (0), Usage Minimum (1) and Usage Maximum (2) carry
+                // the usage page in their upper 16 bits when the item is 32
+                // bits wide (HID 1.11, 6.2.2.8). Every such page is recorded,
+                // so a hostile descriptor cannot hide a keyboard page there.
+                if size == 4 && tag <= 0x2 {
+                    let page = (value >> 16) as u16;
+                    push_page(&mut summary.usage_pages, page);
+                    if tag == 0x0 {
                         local_usages.push((Some(page), value as u16));
-                    } else {
-                        local_usages.push((None, value as u16));
                     }
+                } else if tag == 0x0 {
+                    local_usages.push((None, value as u16));
                 }
             }
             // Reserved item type.
